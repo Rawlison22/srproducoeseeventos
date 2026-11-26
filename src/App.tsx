@@ -1,13 +1,12 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import {
-  Search, ShoppingBag, Sparkles, Cake, Crown, PartyPopper, MailOpen,
-  MessageCircle, X, Calendar, Star,
+  Search, Sparkles, MessageCircle, X, Calendar, Star,
   Moon, Sun, ShoppingCart, Plus, Minus, Trash2, User, LogOut, ShieldCheck,
   Eye, EyeOff, Pencil, ImagePlus, Camera, ZoomIn, ZoomOut, RotateCcw,
   ChevronLeft, ChevronRight, Maximize2, CirclePlus, CheckCircle2, AlertCircle,
   Users, ClipboardList, Send, Video, CornerDownRight, CreditCard, QrCode, Zap,
-  ChevronDown, ChevronUp, BellRing, Lock, Copy, Check
+  ChevronDown, ChevronUp, BellRing, Lock, Copy, Check, Menu, Settings, LogIn
 } from 'lucide-react';
 import {
   onAuthStateChanged,
@@ -268,6 +267,7 @@ const INITIAL_PRODUCTS: Omit<Product, 'id'>[] = [
 ];
 
 const WHATSAPP_NUMBER = '5583999860527';
+const INSTAGRAM_URL = 'https://www.instagram.com/sr_producoeseeventos/';
 
 function normalizeUsername(raw: string): string {
   return raw.trim().toLowerCase().replace(/^@+/, '').replace(/\s+/g, '');
@@ -338,8 +338,8 @@ export function App() {
   const [selectedProductImgIdx, setSelectedProductImgIdx] = useState(0);
   const [cardActiveImages, setCardActiveImages] = useState<Record<string, number>>({});
   const [isDark, setIsDark] = useState(true);
+  const [isMenuDrawerOpen, setIsMenuDrawerOpen] = useState(false);
 
-  // Modal de Pagamento pelo site (Pix com QR Code no valor selecionado ou Cartão de crédito)
   const [pendingCheckout, setPendingCheckout] = useState<CheckoutPayload | null>(null);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('pix');
   const [installments, setInstallments] = useState<number>(1);
@@ -391,7 +391,6 @@ export function App() {
   const pinchStartDistRef = useRef<number | null>(null);
   const pinchStartScaleRef = useRef<number>(1);
 
-  // Seleções do pedido: opção, data do evento e personalização (Tema, Nome e Idade)
   const [selectedOption, setSelectedOption] = useState('');
   const [eventDate, setEventDate] = useState('');
   const [customDetails, setCustomDetails] = useState('');
@@ -459,6 +458,34 @@ export function App() {
   const [cameraError, setCameraError] = useState('');
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+
+  const hasAnyOverlayOpen = Boolean(
+    pendingCheckout ||
+      isOrdersModalOpen ||
+      isUsersModalOpen ||
+      isProfileModalOpen ||
+      isAuthModalOpen ||
+      isAdminPanelOpen ||
+      selectedProduct ||
+      lightboxImages.length > 0 ||
+      isCartOpen ||
+      isMenuDrawerOpen
+  );
+
+  useEffect(() => {
+    if (!hasAnyOverlayOpen) return;
+
+    const prevBodyOverflow = document.body.style.overflow;
+    const prevHtmlOverflow = document.documentElement.style.overflow;
+
+    document.body.style.overflow = 'hidden';
+    document.documentElement.style.overflow = 'hidden';
+
+    return () => {
+      document.body.style.overflow = prevBodyOverflow;
+      document.documentElement.style.overflow = prevHtmlOverflow;
+    };
+  }, [hasAnyOverlayOpen]);
 
   useEffect(() => {
     if (!toast) return;
@@ -619,6 +646,7 @@ export function App() {
         setIsProfileModalOpen(false);
         setIsUsersModalOpen(false);
         setIsOrdersModalOpen(false);
+        setIsMenuDrawerOpen(false);
         setEditingManagedUser(null);
         setIsAdminPanelOpen(false);
         setEditingProductId(null);
@@ -776,6 +804,7 @@ export function App() {
   };
 
   const handleOpenOrdersModal = () => {
+    setIsMenuDrawerOpen(false);
     setIsOrdersModalOpen(true);
     if (isAdmin) {
       markOrdersAsSeenByAdmin();
@@ -1334,6 +1363,7 @@ export function App() {
 
   const handleOpenProfileModal = () => {
     if (!user) return;
+    setIsMenuDrawerOpen(false);
     setProfileUsername(userProfile?.username ?? '');
     setProfileFirstName(userProfile?.firstName ?? '');
     setProfileLastName(userProfile?.lastName ?? '');
@@ -1594,7 +1624,7 @@ export function App() {
       const authorLabel = userProfile?.firstName?.trim()
         ? [userProfile.firstName.trim(), userProfile.lastName?.trim()].filter(Boolean).join(' ')
         : userProfile?.username
-        ? `@${userProfile.username}`
+        ? userProfile.username
         : user.email || 'Usuário';
 
       const nowMs = Date.now();
@@ -1716,7 +1746,7 @@ export function App() {
     const payload = {
       orderNumber: orderCode,
       userId: user?.uid || 'guest',
-      customerName: fullName || (userProfile?.username ? `@${userProfile.username}` : user?.email || 'Cliente'),
+      customerName: fullName || (userProfile?.username ? userProfile.username : user?.email || 'Cliente'),
       customerUsername: userProfile?.username || '',
       customerEmail: user?.email || userProfile?.email || '',
       customerPhone: userProfile?.phone || '',
@@ -2000,6 +2030,8 @@ export function App() {
   };
 
   const handleLogout = async () => {
+    setIsMenuDrawerOpen(false);
+    setIsProfileModalOpen(false);
     await signOut(auth);
   };
 
@@ -2056,10 +2088,11 @@ export function App() {
   };
 
   const trimmedFirstName = userProfile?.firstName?.trim() ?? '';
+  const trimmedUsername = userProfile?.username?.trim() ?? '';
   const displayAccountLabel = trimmedFirstName
     ? trimmedFirstName
-    : userProfile?.username?.trim()
-    ? `@${userProfile.username.trim()}`
+    : trimmedUsername
+    ? trimmedUsername
     : isAdmin
     ? 'Admin'
     : 'Comprador';
@@ -2104,7 +2137,6 @@ export function App() {
           : 'bg-[#FAF7FC] text-[#2D223C]'
       }`}
     >
-      {/* Cabeçalho Responsivo */}
       <header
         className={`sticky top-0 z-40 backdrop-blur-md border-b transition-colors duration-300 ${
           isDark
@@ -2112,24 +2144,23 @@ export function App() {
             : 'bg-white/85 border-purple-100/80 shadow-xs'
         }`}
       >
-        <div className="max-w-6xl mx-auto px-4 py-2.5 flex flex-col md:flex-row items-center justify-between gap-3">
+        <div className="max-w-6xl mx-auto px-4 py-2.5 flex flex-wrap items-center justify-between gap-3">
           <button
             type="button"
             onClick={handleScrollToTop}
             aria-label="Voltar ao topo"
-            className="order-1 md:order-none flex items-center justify-center mx-auto md:mx-0 md:self-auto shrink-0 cursor-pointer"
+            className="order-1 flex items-center justify-center shrink-0 cursor-pointer"
           >
             <img
               src="/logo-sr1.png"
               alt="SR Produções e Eventos - Sonho Realizado"
-              className={`h-24 md:h-28 w-auto object-contain transition-all ${
+              className={`h-20 md:h-28 w-auto object-contain transition-all ${
                 isDark ? 'rounded-xl brightness-105 contrast-105' : 'rounded-xl'
               }`}
             />
           </button>
 
-          {/* Caixa de Pesquisa + Lista Suspensa de Itens */}
-          <div ref={searchBoxRef} className="order-2 md:order-none w-full md:w-80 lg:w-96 relative">
+          <div ref={searchBoxRef} className="order-3 md:order-2 w-full md:w-80 lg:w-96 relative">
             <input
               type="text"
               placeholder="Buscar personalizados, bolos, decoração, convites..."
@@ -2207,95 +2238,36 @@ export function App() {
             )}
           </div>
 
-          <div className="order-3 md:order-none w-full md:w-auto flex flex-wrap items-center justify-center md:justify-end gap-2">
+          <div className="order-2 md:order-3 flex items-center justify-end gap-3">
             {user ? (
-              <div className="flex flex-wrap items-center justify-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={handleOpenOrdersModal}
-                  title={
-                    isAdmin
-                      ? 'Conferir detalhes e dar andamento nos pedidos'
-                      : 'Ver detalhes e andamento dos meus pedidos'
-                  }
-                  className={`relative flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold border transition-all cursor-pointer ${
-                    isAdmin && unseenAdminOrdersCount > 0
-                      ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50 hover:bg-emerald-500/30'
-                      : isDark
-                      ? 'bg-[#16141F] text-purple-200 border-white/10 hover:bg-[#1F1C2B]'
-                      : 'bg-white text-purple-900/85 border-purple-100 hover:bg-purple-50'
-                  }`}
-                >
-                  {isAdmin && unseenAdminOrdersCount > 0 ? (
-                    <BellRing className="w-3.5 h-3.5 text-emerald-300 animate-pulse" />
-                  ) : (
-                    <ClipboardList className="w-3.5 h-3.5 text-purple-400" />
-                  )}
-                  <span>
-                    {isAdmin
-                      ? unseenAdminOrdersCount > 0
-                        ? `Pedidos (${orders.length}) • ${unseenAdminOrdersCount} novo${unseenAdminOrdersCount > 1 ? 's' : ''}`
-                        : `Pedidos (${orders.length})`
-                      : `Meus Pedidos (${orders.length})`}
-                  </span>
-                </button>
-
-                {isAdmin && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setUserSearch('');
-                      setEditingManagedUser(null);
-                      setIsUsersModalOpen(true);
-                      loadAllUsersAndAdmins();
-                    }}
-                    title="Gerenciar perfis e permissões de administrador"
-                    className={`flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold border transition-all cursor-pointer ${
-                      isDark
-                        ? 'bg-purple-500/15 text-purple-200 border-purple-400/35 hover:bg-purple-500/25'
-                        : 'bg-purple-50 text-purple-900 border-purple-200 hover:bg-purple-100'
-                    }`}
-                  >
-                    <Users className="w-3.5 h-3.5 text-purple-400" />
-                    <span>Perfis / Admins</span>
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  onClick={handleOpenProfileModal}
-                  title="Visualizar e editar meu perfil"
-                  className={`flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold border transition-all cursor-pointer ${
+              <button
+                type="button"
+                onClick={handleOpenProfileModal}
+                aria-label="Abrir meu perfil"
+                title={`Perfil de ${displayAccountLabel}`}
+                className="flex flex-col items-center cursor-pointer group"
+              >
+                <span
+                  className={`w-9 h-9 rounded-full overflow-hidden border flex items-center justify-center shrink-0 transition-transform group-hover:scale-105 ${
                     isDark
-                      ? 'bg-[#16141F] text-purple-200 border-white/10 hover:bg-[#1F1C2B]'
-                      : 'bg-white text-purple-900/80 border-purple-100 hover:bg-purple-50'
+                      ? 'bg-[#16141F] border-purple-400/50'
+                      : 'bg-purple-50 border-purple-300'
                   }`}
                 >
                   {userProfile?.photoURL ? (
                     <img
                       src={userProfile.photoURL}
                       alt={displayAccountLabel}
-                      className="w-4 h-4 rounded-full object-cover"
+                      className="w-full h-full object-cover"
                     />
                   ) : (
-                    <User className="w-3.5 h-3.5 text-pink-400" />
+                    <User className="w-4 h-4 text-purple-400" />
                   )}
-                  <span>{displayAccountLabel}</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={handleLogout}
-                  title={`Logado como ${user.email} (${isAdmin ? 'Admin' : 'Comprador'}) — clique para sair`}
-                  className={`flex items-center gap-1.5 px-3 py-2 rounded-full text-xs font-semibold border transition-all cursor-pointer ${
-                    isDark
-                      ? 'bg-[#16141F] text-purple-200 border-white/10 hover:bg-[#1F1C2B]'
-                      : 'bg-white text-purple-900/80 border-purple-100 hover:bg-purple-50'
-                  }`}
-                >
-                  <LogOut className="w-3.5 h-3.5 opacity-70" />
-                </button>
-              </div>
+                </span>
+                <span className="text-[10px] leading-tight font-semibold mt-0.5 max-w-[78px] truncate">
+                  {displayAccountLabel}
+                </span>
+              </button>
             ) : (
               <div ref={loginButtonWrapperRef} className="relative">
                 <button
@@ -2305,30 +2277,27 @@ export function App() {
                     resetAuthFields();
                     setIsAuthModalOpen(true);
                   }}
-                  className={`flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold border transition-all cursor-pointer ${
-                    isDark
-                      ? 'bg-[#16141F] text-purple-200 border-white/10 hover:bg-[#1F1C2B]'
-                      : 'bg-white text-purple-900/80 border-purple-100 hover:bg-purple-50'
-                  }`}
+                  aria-label="Fazer login"
+                  title="Login"
+                  className="p-1.5 bg-sr-gradient text-white rounded-xl shadow-sm hover:opacity-95 transition-opacity flex items-center justify-center cursor-pointer"
                 >
-                  <User className="w-3.5 h-3.5 text-purple-400" />
-                  <span>Entrar</span>
+                  <LogIn className="w-5 h-5" />
                 </button>
 
                 {authReady && showLoginPopUp && !isAuthModalOpen && (
                   <div
                     role="dialog"
                     aria-label="Convite de login"
-                    className={`absolute right-0 mt-2 w-56 rounded-2xl p-3 border shadow-xl backdrop-blur-md z-50 transition-all ${
+                    className={`fixed left-4 right-4 mt-2 max-w-[calc(100vw-2rem)] sm:left-auto sm:right-4 sm:w-56 sm:max-w-none rounded-2xl p-3 border shadow-xl backdrop-blur-md z-50 transition-all ${
                       isDark
-                        ? 'bg-[#14121B]/55 border-white/15 text-zinc-100 shadow-black/40'
-                        : 'bg-white/55 border-purple-200/70 text-[#2D223C] shadow-purple-900/10'
+                        ? 'bg-[#14121B]/90 border-white/15 text-zinc-100 shadow-black/40'
+                        : 'bg-white/95 border-purple-200/80 text-[#2D223C] shadow-purple-900/10'
                     }`}
                   >
                     <p className="text-xs font-semibold mb-2">
                       Gostaria de fazer login?
                     </p>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-2">
                       <button
                         type="button"
                         onClick={() => {
@@ -2337,17 +2306,17 @@ export function App() {
                           setAuthMode('login');
                           setIsAuthModalOpen(true);
                         }}
-                        className="flex-1 py-1.5 px-2.5 rounded-full bg-sr-gradient text-white text-[11px] font-semibold shadow-xs hover:opacity-95 transition-opacity cursor-pointer"
+                        className="flex-1 min-h-9 py-1.5 px-3 rounded-full bg-sr-gradient text-white text-xs font-semibold shadow-xs hover:opacity-95 transition-opacity cursor-pointer"
                       >
                         Sim
                       </button>
                       <button
                         type="button"
                         onClick={() => setShowLoginPopUp(false)}
-                        className={`flex-1 py-1.5 px-2.5 rounded-full border text-[11px] font-medium transition-colors cursor-pointer ${
+                        className={`flex-1 min-h-9 py-1.5 px-3 rounded-full border text-xs font-medium transition-colors cursor-pointer ${
                           isDark
                             ? 'border-white/15 bg-black/25 text-zinc-200 hover:bg-black/40'
-                            : 'border-purple-200/80 bg-white/50 text-purple-950 hover:bg-white/80'
+                            : 'border-purple-200/80 bg-white/70 text-purple-950 hover:bg-white'
                         }`}
                       >
                         Não
@@ -2360,38 +2329,266 @@ export function App() {
 
             <button
               type="button"
-              onClick={() => setIsDark((prev) => !prev)}
-              className={`flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold border transition-all cursor-pointer ${
-                isDark
-                  ? 'bg-[#16141F] text-purple-200 border-white/10 hover:bg-[#1F1C2B]'
-                  : 'bg-white text-purple-900/80 border-purple-100 hover:bg-purple-50'
-              }`}
-              title="Alternar entre tema escuro e claro"
+              onClick={() => setIsMenuDrawerOpen(true)}
+              aria-label="Abrir menu de configurações"
+              title="Menu e Configurações"
+              className="relative p-1.5 hover:opacity-85 transition-opacity cursor-pointer"
             >
-              {isDark ? (
-                <>
-                  <Sun className="w-3.5 h-3.5 text-amber-400" />
-                  <span>Tema Claro</span>
-                </>
-              ) : (
-                <>
-                  <Moon className="w-3.5 h-3.5 text-purple-600" />
-                  <span>Tema Escuro</span>
-                </>
+              <Menu className="w-7 h-7 text-purple-400" />
+              {user && isAdmin && unseenAdminOrdersCount > 0 && (
+                <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#0A090E] absolute top-1 right-1" />
               )}
             </button>
           </div>
         </div>
       </header>
 
-      {/* Banner Principal */}
+      <div
+        aria-hidden={!isMenuDrawerOpen}
+        className={`fixed inset-0 z-50 flex justify-end transition-opacity duration-300 ${
+          isMenuDrawerOpen
+            ? 'bg-black/70 backdrop-blur-xs opacity-100 pointer-events-auto'
+            : 'bg-black/0 opacity-0 pointer-events-none'
+        }`}
+        onClick={() => setIsMenuDrawerOpen(false)}
+      >
+        <aside
+          aria-label="Barra lateral de configurações"
+          onClick={(e) => e.stopPropagation()}
+          className={`w-full max-w-xs h-full flex flex-col justify-between p-5 border-l shadow-2xl transform transition-transform duration-300 ease-out ${
+            isMenuDrawerOpen ? 'translate-x-0' : 'translate-x-full'
+          } ${
+            isDark
+              ? 'bg-[#14121B] border-white/10 text-zinc-100'
+              : 'bg-white border-purple-100 text-gray-800'
+          }`}
+        >
+          <div className="space-y-5 overflow-y-auto pr-1">
+            <div className={`flex items-center justify-between pb-3.5 border-b ${isDark ? 'border-white/10' : 'border-purple-100'}`}>
+              <div className="flex items-center gap-2">
+                <Settings className="w-4 h-4 text-purple-400" />
+                <h3 className="font-bold text-base">Configurações</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsMenuDrawerOpen(false)}
+                aria-label="Fechar menu"
+                className={`w-8 h-8 rounded-full flex items-center justify-center cursor-pointer ${
+                  isDark ? 'hover:bg-white/10' : 'hover:bg-purple-50'
+                }`}
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {user ? (
+              <button
+                type="button"
+                onClick={handleOpenProfileModal}
+                className={`w-full p-3.5 rounded-2xl border flex items-center gap-3 text-left transition-all cursor-pointer ${
+                  isDark
+                    ? 'bg-[#1C1926] border-white/10 hover:border-purple-400/40 hover:bg-[#231F2F]'
+                    : 'bg-purple-50/50 border-purple-100 hover:border-purple-300 hover:bg-purple-50'
+                }`}
+              >
+                <div
+                  className={`w-11 h-11 rounded-full overflow-hidden border flex items-center justify-center shrink-0 ${
+                    isDark ? 'bg-[#14121B] border-white/10' : 'bg-white border-purple-200'
+                  }`}
+                >
+                  {userProfile?.photoURL ? (
+                    <img
+                      src={userProfile.photoURL}
+                      alt={displayAccountLabel}
+                      className="w-full h-full object-cover"
+                    />
+                  ) : (
+                    <User className="w-5 h-5 text-purple-400" />
+                  )}
+                </div>
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-bold truncate">{displayAccountLabel}</p>
+                  <p className="text-[11px] opacity-70 truncate">{user.email}</p>
+                  {isAdmin && (
+                    <span className="inline-block mt-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                      Administrador
+                    </span>
+                  )}
+                </div>
+                <ChevronRight className="w-4 h-4 opacity-50 shrink-0" />
+              </button>
+            ) : (
+              <div
+                className={`p-3.5 rounded-2xl border space-y-2.5 text-xs ${
+                  isDark ? 'bg-[#1C1926] border-white/10' : 'bg-purple-50/50 border-purple-100'
+                }`}
+              >
+                <p className="opacity-80">Entre na sua conta para gerenciar perfil e pedidos.</p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsMenuDrawerOpen(false);
+                    resetAuthFields();
+                    setIsAuthModalOpen(true);
+                  }}
+                  className="w-full py-2.5 px-4 rounded-full bg-sr-gradient text-white font-semibold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  <span>Entrar / Criar conta</span>
+                </button>
+              </div>
+            )}
+
+            <div className="space-y-2">
+              <p className="text-[11px] font-bold uppercase tracking-wider opacity-60 px-1">
+                Conta e Pedidos
+              </p>
+
+              {user && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleOpenOrdersModal}
+                    className={`w-full px-4 py-3 rounded-2xl border text-xs font-semibold flex items-center justify-between transition-all cursor-pointer ${
+                      isAdmin && unseenAdminOrdersCount > 0
+                        ? 'bg-emerald-500/15 text-emerald-200 border-emerald-400/40 hover:bg-emerald-500/25'
+                        : isDark
+                        ? 'bg-[#1C1926] text-zinc-100 border-white/10 hover:bg-[#252132]'
+                        : 'bg-white text-purple-950 border-purple-100 hover:bg-purple-50'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      {isAdmin && unseenAdminOrdersCount > 0 ? (
+                        <BellRing className="w-4 h-4 text-emerald-300" />
+                      ) : (
+                        <ClipboardList className="w-4 h-4 text-purple-400" />
+                      )}
+                      <span>
+                        {isAdmin
+                          ? `Pedidos (${orders.length})`
+                          : `Meus Pedidos (${orders.length})`}
+                      </span>
+                    </span>
+                    <span className="flex items-center gap-1.5">
+                      {isAdmin && unseenAdminOrdersCount > 0 && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500 text-black">
+                          +{unseenAdminOrdersCount} novo{unseenAdminOrdersCount > 1 ? 's' : ''}
+                        </span>
+                      )}
+                      <ChevronRight className="w-4 h-4 opacity-50" />
+                    </span>
+                  </button>
+
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMenuDrawerOpen(false);
+                        setUserSearch('');
+                        setEditingManagedUser(null);
+                        setIsUsersModalOpen(true);
+                        loadAllUsersAndAdmins();
+                      }}
+                      className={`w-full px-4 py-3 rounded-2xl border text-xs font-semibold flex items-center justify-between transition-all cursor-pointer ${
+                        isDark
+                          ? 'bg-purple-500/15 text-purple-200 border-purple-400/35 hover:bg-purple-500/25'
+                          : 'bg-purple-50 text-purple-900 border-purple-200 hover:bg-purple-100'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Users className="w-4 h-4 text-purple-400" />
+                        <span>Perfis / Admins</span>
+                      </span>
+                      <ChevronRight className="w-4 h-4 opacity-50" />
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+
+            <div className="space-y-2">
+              <p className="text-[11px] font-bold uppercase tracking-wider opacity-60 px-1">
+                Aparência
+              </p>
+
+              <button
+                type="button"
+                onClick={() => setIsDark((prev) => !prev)}
+                className={`w-full px-4 py-3 rounded-2xl border text-xs font-semibold flex items-center justify-between transition-all cursor-pointer ${
+                  isDark
+                    ? 'bg-[#1C1926] text-purple-200 border-white/10 hover:bg-[#252132]'
+                    : 'bg-white text-purple-950 border-purple-100 hover:bg-purple-50'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  {isDark ? (
+                    <>
+                      <Sun className="w-4 h-4 text-amber-400" />
+                      <span>Tema Claro</span>
+                    </>
+                  ) : (
+                    <>
+                      <Moon className="w-4 h-4 text-purple-600" />
+                      <span>Tema Escuro</span>
+                    </>
+                  )}
+                </span>
+                <span className="text-[11px] opacity-65">
+                  {isDark ? 'Ativo: Escuro' : 'Ativo: Claro'}
+                </span>
+              </button>
+            </div>
+          </div>
+
+          <div className={`pt-3.5 border-t space-y-2 ${isDark ? 'border-white/10' : 'border-purple-100'}`}>
+            <a
+              href={INSTAGRAM_URL}
+              target="_blank"
+              rel="noreferrer"
+              className={`w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-full border text-xs font-semibold transition-colors ${
+                isDark
+                  ? 'bg-[#1C1926] text-zinc-100 border-white/15 hover:bg-[#252132]'
+                  : 'bg-white text-purple-950 border-purple-200 hover:bg-purple-50'
+              }`}
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="w-4 h-4 text-pink-500"
+                aria-hidden="true"
+              >
+                <rect width="20" height="20" x="2" y="2" rx="5" ry="5" />
+                <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z" />
+                <line x1="17.5" x2="17.51" y1="6.5" y2="6.5" />
+              </svg>
+              <span>Instagram</span>
+            </a>
+
+            <a
+              href={`https://wa.me/${WHATSAPP_NUMBER}`}
+              target="_blank"
+              rel="noreferrer"
+              className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-full bg-sr-gradient text-white text-xs font-semibold shadow-sm hover:opacity-95 transition-opacity"
+            >
+              <MessageCircle className="w-4 h-4" />
+              <span>Fale conosco</span>
+            </a>
+          </div>
+        </aside>
+      </div>
+
       <section className="max-w-6xl mx-auto w-full px-4 pt-6">
         <div
           className={`rounded-3xl bg-sr-gradient p-6 md:p-10 text-white relative overflow-hidden ${
             isDark ? 'shadow-xl shadow-purple-950/30 border border-white/10' : 'shadow-lg shadow-purple-200/60'
           }`}
         >
-          <div className="relative z-10 max-w-2xl">
+          <div className="relative z-10 max-w-2xl mx-auto text-center flex flex-col items-center">
             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-black/25 backdrop-blur-xs text-xs font-medium mb-3">
               <Sparkles className="w-3.5 h-3.5" /> SR Produções e Eventos • Feito com amor
             </span>
@@ -2408,37 +2605,44 @@ export function App() {
         </div>
       </section>
 
-      {/* Filtros de Categoria */}
       <section className="max-w-6xl mx-auto w-full px-4 pt-7 pb-2">
-        <div className="flex items-center gap-2.5 overflow-x-auto pb-2 no-scrollbar">
-          {[
-            { id: 'todos', label: 'Todos', icon: ShoppingBag },
-            { id: 'personalizados', label: 'Personalizados', icon: Crown },
-            { id: 'decoracao', label: 'Decoração', icon: PartyPopper },
-            { id: 'bolos-doces', label: 'Bolo e Doces', icon: Cake },
-            { id: 'convites', label: 'Convites', icon: MailOpen },
-          ].map((cat) => {
-            const Icon = cat.icon;
-            const isActive = selectedCategory === cat.id;
-            return (
-              <button
-                key={cat.id}
-                onClick={() => setSelectedCategory(cat.id as any)}
-                className={`flex items-center gap-2 px-5 py-2.5 rounded-full text-sm font-medium whitespace-nowrap transition-all cursor-pointer ${
-                  isActive
-                    ? isDark
-                      ? 'bg-sr-gradient text-white shadow-md shadow-purple-950/60'
-                      : 'bg-sr-gradient text-white shadow-md shadow-purple-200'
-                    : isDark
-                    ? 'bg-[#16141F] text-zinc-300 hover:bg-[#1F1C2B] border border-white/10'
-                    : 'bg-white text-purple-900/70 hover:bg-purple-50 border border-purple-100/80'
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2">
+            <label className="relative inline-flex items-center">
+              <span className="sr-only">Filtrar categoria</span>
+              <select
+                aria-label="Filtrar por categoria"
+                value={selectedCategory}
+                onChange={(e) => setSelectedCategory(e.target.value as any)}
+                className={`appearance-none pl-4 pr-9 py-2.5 rounded-full text-sm font-semibold border transition-all cursor-pointer focus:outline-none focus:ring-2 ${
+                  isDark
+                    ? 'bg-[#16141F] text-zinc-100 border-white/15 hover:bg-[#1F1C2B] focus:ring-purple-500/40'
+                    : 'bg-white text-purple-950 border-purple-200 hover:bg-purple-50 focus:ring-purple-300'
                 }`}
               >
-                <Icon className="w-4 h-4" />
-                {cat.label}
+                <option value="todos">Filtro: Todos</option>
+                <option value="personalizados">Filtro: Personalizados</option>
+                <option value="decoracao">Filtro: Decoração</option>
+                <option value="bolos-doces">Filtro: Bolo e Doces</option>
+                <option value="convites">Filtro: Convites</option>
+              </select>
+              <ChevronDown className="w-4 h-4 pointer-events-none absolute right-3 text-purple-400" />
+            </label>
+
+            {selectedCategory !== 'todos' && (
+              <button
+                type="button"
+                onClick={() => setSelectedCategory('todos')}
+                className={`px-3 py-2 rounded-full text-xs font-medium border cursor-pointer ${
+                  isDark
+                    ? 'bg-purple-500/15 text-purple-200 border-purple-400/30 hover:bg-purple-500/25'
+                    : 'bg-purple-50 text-purple-800 border-purple-200 hover:bg-purple-100'
+                }`}
+              >
+                Limpar filtro
               </button>
-            );
-          })}
+            )}
+          </div>
 
           {isAdmin && (
             <button
@@ -2457,7 +2661,6 @@ export function App() {
         </div>
       </section>
 
-      {/* Grade de Produtos */}
       <main className="max-w-6xl mx-auto w-full px-4 py-5 flex-1">
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4 md:gap-6">
           {filteredProducts.map((product) => {
@@ -2604,7 +2807,6 @@ export function App() {
         </div>
       </main>
 
-      {/* Modal de Pagamento pelo Site (QR Code Pix no Valor Selecionado + Validação do Valor ou Cartão) */}
       {pendingCheckout && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4">
           <div
@@ -2914,7 +3116,6 @@ export function App() {
         </div>
       )}
 
-      {/* Modal de Lista e Detalhes de Pedidos (Cliente e Admin) */}
       {user && isOrdersModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
           <div
@@ -2992,7 +3193,7 @@ export function App() {
                           <p className="text-[11px] opacity-85 mt-0.5">
                             Cliente: <strong>{ord.customerName}</strong>
                             {ord.customerPhone ? ` • ${ord.customerPhone}` : ''}
-                            {isAdmin && ord.customerUsername ? ` • @${ord.customerUsername}` : ''}
+                            {isAdmin && ord.customerUsername ? ` • ${ord.customerUsername}` : ''}
                           </p>
                         </div>
 
@@ -3139,7 +3340,6 @@ export function App() {
         </div>
       )}
 
-      {/* Modal de Gerenciamento de Perfis e Administradores (Apenas Admin) */}
       {isAdmin && isUsersModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
           <div
@@ -3290,7 +3490,7 @@ export function App() {
                     type="text"
                     value={userSearch}
                     onChange={(e) => setUserSearch(e.target.value)}
-                    placeholder="Buscar usuário por nome, @usuário, e-mail ou telefone..."
+                    placeholder="Buscar usuário por nome, usuário, e-mail ou telefone..."
                     className={`w-full pl-10 pr-4 py-2 rounded-2xl border text-xs focus:outline-none ${
                       isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100' : 'border-purple-100 bg-purple-50/40'
                     }`}
@@ -3332,11 +3532,11 @@ export function App() {
                             <div className="min-w-0">
                               <div className="flex items-center gap-2 flex-wrap">
                                 <span className="text-xs font-bold truncate">
-                                  {fullName || (target.username ? `@${target.username}` : 'Sem nome')}
+                                  {fullName || (target.username ? target.username : 'Sem nome')}
                                 </span>
                                 {target.username && fullName && (
                                   <span className="text-[11px] text-purple-400 font-medium">
-                                    @{target.username}
+                                    {target.username}
                                   </span>
                                 )}
                                 <span
@@ -3399,7 +3599,6 @@ export function App() {
         </div>
       )}
 
-      {/* Modal de Visualizar e Editar Perfil (Cliente e Admin) */}
       {user && isProfileModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
           <div
@@ -3552,12 +3751,20 @@ export function App() {
               >
                 {savingProfile ? 'Salvando...' : 'Salvar Perfil'}
               </button>
+
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="w-full py-2.5 px-4 rounded-full bg-rose-600/15 hover:bg-rose-600/25 text-rose-400 border border-rose-500/35 font-semibold text-xs flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                <LogOut className="w-4 h-4" />
+                <span>Sair da conta</span>
+              </button>
             </form>
           </div>
         </div>
       )}
 
-      {/* Modal de Login / Cadastro */}
       {isAuthModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
           <div
@@ -3791,7 +3998,6 @@ export function App() {
         </div>
       )}
 
-      {/* Modal do Administrador para Cadastrar ou Editar Produto (Múltiplas Fotos) */}
       {isAdmin && isAdminPanelOpen && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
           <div
@@ -4063,7 +4269,6 @@ export function App() {
         </div>
       )}
 
-      {/* Modal de Detalhes do Produto, Data do Evento, Personalização e Avaliações */}
       {selectedProduct && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
           <div
@@ -4246,7 +4451,6 @@ export function App() {
                 </div>
               </div>
 
-              {/* Seção de Avaliações, Comentários, Mídia e Resposta do Admin */}
               <div
                 className={`p-6 border-t space-y-4 ${
                   isDark ? 'border-white/10 bg-[#110F18]' : 'border-purple-100 bg-purple-50/30'
@@ -4653,7 +4857,6 @@ export function App() {
         </div>
       )}
 
-      {/* Visualizador Interativo em Tela Cheia com Zoom Livre */}
       {lightboxImages.length > 0 && (
         <div
           className="fixed inset-0 z-[60] bg-black/95 backdrop-blur-md flex flex-col select-none"
@@ -4778,7 +4981,6 @@ export function App() {
         </div>
       )}
 
-      {/* Botão Flutuante do Carrinho */}
       {totalItems > 0 && (
         <button
           type="button"
@@ -4793,7 +4995,6 @@ export function App() {
         </button>
       )}
 
-      {/* Gaveta Lateral do Carrinho */}
       {isCartOpen && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex justify-end">
           <div
@@ -4913,7 +5114,6 @@ export function App() {
         </div>
       )}
 
-      {/* Aviso Toast */}
       {toast && (
         <div
           className={`fixed bottom-5 left-5 z-50 max-w-sm px-4 py-3 rounded-2xl border shadow-xl text-xs font-medium flex items-center gap-2 ${
@@ -4931,7 +5131,6 @@ export function App() {
         </div>
       )}
 
-      {/* Rodapé */}
       <footer
         className={`border-t py-5 mt-12 transition-colors ${
           isDark
@@ -4939,12 +5138,12 @@ export function App() {
             : 'bg-white border-purple-100/80 text-gray-600'
         }`}
       >
-        <div className="max-w-6xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-4">
+        <div className="max-w-6xl mx-auto px-4 flex flex-row items-center justify-between gap-3">
           <button
             type="button"
             onClick={handleScrollToTop}
             aria-label="Voltar ao topo"
-            className="flex items-center justify-start shrink-0 cursor-pointer self-start sm:self-center"
+            className="flex items-center justify-start shrink-0 cursor-pointer"
           >
             <img
               src="/logo-sr1.png"
@@ -4955,15 +5154,45 @@ export function App() {
             />
           </button>
 
-          <a
-            href={`https://wa.me/${WHATSAPP_NUMBER}`}
-            target="_blank"
-            rel="noreferrer"
-            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full bg-sr-gradient text-white text-xs md:text-sm font-semibold shadow-sm hover:opacity-95 transition-opacity shrink-0"
-          >
-            <MessageCircle className="w-4 h-4" />
-            <span>Fale conosco</span>
-          </a>
+          <div className="flex flex-wrap items-center justify-end gap-2 ml-auto">
+            <a
+              href={INSTAGRAM_URL}
+              target="_blank"
+              rel="noreferrer"
+              className={`inline-flex items-center gap-2 px-4 md:px-5 py-2.5 rounded-full border text-xs md:text-sm font-semibold transition-colors shrink-0 ${
+                isDark
+                  ? 'bg-[#16141F] text-zinc-100 border-white/15 hover:bg-[#1F1C2B]'
+                  : 'bg-white text-purple-950 border-purple-200 hover:bg-purple-50'
+              }`}
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="w-4 h-4 text-pink-500"
+                aria-hidden="true"
+              >
+                <rect width="20" height="20" x="2" y="2" rx="5" ry="5" />
+                <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z" />
+                <line x1="17.5" x2="17.51" y1="6.5" y2="6.5" />
+              </svg>
+              <span>Siga-nos</span>
+            </a>
+
+            <a
+              href={`https://wa.me/${WHATSAPP_NUMBER}`}
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-2 px-4 md:px-5 py-2.5 rounded-full bg-sr-gradient text-white text-xs md:text-sm font-semibold shadow-sm hover:opacity-95 transition-opacity shrink-0"
+            >
+              <MessageCircle className="w-4 h-4" />
+              <span>Fale conosco</span>
+            </a>
+          </div>
         </div>
       </footer>
     </div>
