@@ -1,0 +1,45 @@
+@import "tailwindcss";
+
+@layer base {
+  body {
+    background-color: #FAF7FC;
+    color: #2D223C;
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+    overflow-x: hidden;
+    transition: background-color 0.3s ease, color 0.3s ease;
+  }
+}
+
+/* Gradientes oficiais extraídos da logo SR Sonho Realizado */
+.bg-sr-gradient {
+  background: linear-gradient(135deg, #FF00CC 0%, #9D00FF 55%, #4A00FF 100%);
+}
+
+.text-sr-gradient {
+  background: linear-gradient(135deg, #FF00CC 0%, #9D00FF 55%, #4A00FF 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+/* No modo escuro, o gradiente fica levemente mais profundo e elegante */
+.dark-mode .bg-sr-gradient {
+  background: linear-gradient(135deg, #D900AD 0%, #7E00CC 55%, #3B00CC 100%);
+}
+
+.dark-mode .text-sr-gradient {
+  background: linear-gradient(135deg, #FF47DA 0%, #B84DFF 55%, #7547FF 100%);
+  -webkit-background-clip: text;
+  -webkit-text-fill-color: transparent;
+}
+
+/* Scrollbar suave e discreta */
+::-webkit-scrollbar {
+  width: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #A855F7;
+  border-radius: 9999px;
+}
