@@ -1,10 +1,13 @@
 import React, { useState, useEffect, useRef } from 'react';
+import { QRCodeSVG } from 'qrcode.react';
 import {
   Search, ShoppingBag, Sparkles, Cake, Crown, PartyPopper, MailOpen,
-  MessageCircle, CreditCard, QrCode, X, Calendar, Star,
+  MessageCircle, X, Calendar, Star,
   Moon, Sun, ShoppingCart, Plus, Minus, Trash2, User, LogOut, ShieldCheck,
   Eye, EyeOff, Pencil, ImagePlus, Camera, ZoomIn, ZoomOut, RotateCcw,
-  ChevronLeft, ChevronRight, Maximize2, CirclePlus
+  ChevronLeft, ChevronRight, Maximize2, CirclePlus, CheckCircle2, AlertCircle,
+  Users, ClipboardList, Send, Video, CornerDownRight, CreditCard, QrCode, Zap,
+  ChevronDown, ChevronUp, BellRing, Lock, Copy, Check
 } from 'lucide-react';
 import {
   onAuthStateChanged,
@@ -26,7 +29,9 @@ import {
   query,
   where,
   setDoc,
-  writeBatch
+  writeBatch,
+  serverTimestamp,
+  orderBy
 } from 'firebase/firestore';
 import { auth, db } from './firebase';
 
@@ -42,6 +47,59 @@ interface Product {
   images: string[];
   description: string;
   options: string[];
+}
+
+interface ReviewMediaItem {
+  type: 'image' | 'video';
+  url: string;
+}
+
+interface ProductReview {
+  id: string;
+  userId: string;
+  authorLabel: string;
+  rating: number;
+  comment: string;
+  media: ReviewMediaItem[];
+  adminReply?: string;
+  adminReplyUpdatedAtMs?: number;
+  createdAtMs: number;
+  updatedAtMs?: number;
+}
+
+type OrderStatus = 'Preparando' | 'Pronto' | 'Entregue' | 'Falta informações';
+type PaymentMethod = 'pix' | 'credit_card';
+type PaymentStatus = 'Pago';
+
+interface OrderItemSummary {
+  productId: string;
+  productName: string;
+  option: string;
+  eventDate: string;
+  customDetails: string;
+  quantity: number;
+  unitPrice: number;
+}
+
+interface OrderRecord {
+  id: string;
+  orderNumber: string;
+  userId: string;
+  customerName: string;
+  customerUsername: string;
+  customerEmail: string;
+  customerPhone: string;
+  paymentMethod?: PaymentMethod;
+  paymentStatus?: PaymentStatus;
+  paymentReference?: string;
+  installments?: number;
+  adminNotified?: boolean;
+  adminSeen?: boolean;
+  items: OrderItemSummary[];
+  total: number;
+  status: OrderStatus;
+  adminNote: string;
+  createdAtMs: number;
 }
 
 interface CartItem {
@@ -63,7 +121,71 @@ interface UserProfile {
   email: string;
 }
 
+interface ManagedUserProfile extends UserProfile {
+  uid: string;
+  isAdminUser: boolean;
+}
+
+interface CheckoutPayload {
+  items: OrderItemSummary[];
+  total: number;
+  clearCartOnSuccess?: boolean;
+}
+
+const ORDER_STATUS_OPTIONS: OrderStatus[] = [
+  'Preparando',
+  'Pronto',
+  'Entregue',
+  'Falta informações',
+];
+
 const DEFAULT_IMAGE = 'https://images.unsplash.com/photo-1558301211-0d8c8ddee6ec?auto=format&fit=crop&w=600&q=80';
+const PIX_KEY_DISPLAY = 'srproducoes.eventos@pix.com.br';
+const PIX_MERCHANT_NAME = 'SR PRODUCOES EVENTOS';
+const PIX_MERCHANT_CITY = 'CONDE PB';
+
+function formatEmvField(id: string, value: string): string {
+  const len = String(value.length).padStart(2, '0');
+  return `${id}${len}${value}`;
+}
+
+function computeCrc16Ccitt(payload: string): string {
+  let crc = 0xffff;
+  for (let i = 0; i < payload.length; i++) {
+    crc ^= payload.charCodeAt(i) << 8;
+    for (let bit = 0; bit < 8; bit++) {
+      if ((crc & 0x8000) !== 0) {
+        crc = ((crc << 1) ^ 0x1021) & 0xffff;
+      } else {
+        crc = (crc << 1) & 0xffff;
+      }
+    }
+  }
+  return crc.toString(16).toUpperCase().padStart(4, '0');
+}
+
+function buildPixBrCode(amount: number, txId: string): string {
+  const safeAmount = Math.max(0.01, Number(amount || 0)).toFixed(2);
+  const sanitizedTx = txId.replace(/[^A-Za-z0-9]/g, '').slice(0, 25) || 'PEDIDO';
+  const gui = formatEmvField('00', 'br.gov.bcb.pix');
+  const key = formatEmvField('01', PIX_KEY_DISPLAY.slice(0, 77));
+  const merchantAccountInfo = formatEmvField('26', `${gui}${key}`);
+  const additionalDataField = formatEmvField('62', formatEmvField('05', sanitizedTx));
+
+  const withoutCrc =
+    formatEmvField('00', '01') +
+    merchantAccountInfo +
+    formatEmvField('52', '0000') +
+    formatEmvField('53', '986') +
+    formatEmvField('54', safeAmount) +
+    formatEmvField('58', 'BR') +
+    formatEmvField('59', PIX_MERCHANT_NAME.slice(0, 25)) +
+    formatEmvField('60', PIX_MERCHANT_CITY.slice(0, 15)) +
+    additionalDataField +
+    '6304';
+
+  return `${withoutCrc}${computeCrc16Ccitt(withoutCrc)}`;
+}
 
 const LIGHT_CARD_GRADIENT_BORDER_STYLE: React.CSSProperties = {
   border: '1px solid transparent',
@@ -151,6 +273,23 @@ function normalizeUsername(raw: string): string {
   return raw.trim().toLowerCase().replace(/^@+/, '').replace(/\s+/g, '');
 }
 
+function generateOrderCode(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  const randomChars = Math.random().toString(36).substring(2, 8).toUpperCase();
+  const randomNum = Math.floor(100 + Math.random() * 900);
+  return `PED-${y}${m}${d}-${randomNum}${randomChars}`;
+}
+
+function formatDateBR(isoDate: string): string {
+  if (!isoDate) return '';
+  const parts = isoDate.split('-');
+  if (parts.length !== 3) return isoDate;
+  return `${parts[2]}/${parts[1]}/${parts[0]}`;
+}
+
 function fileToCompressedDataUrl(file: File, maxWidth = 720, quality = 0.72): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -180,6 +319,15 @@ function fileToCompressedDataUrl(file: File, maxWidth = 720, quality = 0.72): Pr
   });
 }
 
+function fileToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ''));
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
 export function App() {
   const [products, setProducts] = useState<Product[]>([]);
   const [selectedCategory, setSelectedCategory] = useState<'todos' | 'personalizados' | 'decoracao' | 'bolos-doces' | 'convites'>('todos');
@@ -191,6 +339,48 @@ export function App() {
   const [cardActiveImages, setCardActiveImages] = useState<Record<string, number>>({});
   const [isDark, setIsDark] = useState(true);
 
+  // Modal de Pagamento pelo site (Pix com QR Code no valor selecionado ou Cartão de crédito)
+  const [pendingCheckout, setPendingCheckout] = useState<CheckoutPayload | null>(null);
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('pix');
+  const [installments, setInstallments] = useState<number>(1);
+  const [pixTxCode, setPixTxCode] = useState<string>('');
+  const [pixReceiptInput, setPixReceiptInput] = useState<string>('');
+  const [pixConfirmedAmountInput, setPixConfirmedAmountInput] = useState<string>('');
+  const [pixAmountAcknowledged, setPixAmountAcknowledged] = useState<boolean>(false);
+  const [copiedPixCode, setCopiedPixCode] = useState<boolean>(false);
+  const [cardHolderInput, setCardHolderInput] = useState('');
+  const [cardNumberInput, setCardNumberInput] = useState('');
+  const [cardExpiryInput, setCardExpiryInput] = useState('');
+  const [cardCvvInput, setCardCvvInput] = useState('');
+  const [paymentError, setPaymentError] = useState('');
+  const [processingPayment, setProcessingPayment] = useState(false);
+
+  const [productReviews, setProductReviews] = useState<ProductReview[]>([]);
+  const [reviewRating, setReviewRating] = useState<number>(5);
+  const [reviewComment, setReviewComment] = useState('');
+  const [reviewMedia, setReviewMedia] = useState<ReviewMediaItem[]>([]);
+  const [editingReviewId, setEditingReviewId] = useState<string | null>(null);
+  const [submittingReview, setSubmittingReview] = useState(false);
+
+  const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
+  const [replyingReviewId, setReplyingReviewId] = useState<string | null>(null);
+  const [savingReplyId, setSavingReplyId] = useState<string | null>(null);
+
+  const reviewGalleryInputRef = useRef<HTMLInputElement | null>(null);
+  const reviewVideoInputRef = useRef<HTMLInputElement | null>(null);
+  const reviewMobileCameraInputRef = useRef<HTMLInputElement | null>(null);
+  const [isReviewCameraOpen, setIsReviewCameraOpen] = useState(false);
+  const reviewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const reviewStreamRef = useRef<MediaStream | null>(null);
+
+  const [orders, setOrders] = useState<OrderRecord[]>([]);
+  const [isOrdersModalOpen, setIsOrdersModalOpen] = useState(false);
+  const [expandedOrderIds, setExpandedOrderIds] = useState<Record<string, boolean>>({});
+  const [orderStatusDrafts, setOrderStatusDrafts] = useState<Record<string, OrderStatus>>({});
+  const [orderNoteDrafts, setOrderNoteDrafts] = useState<Record<string, string>>({});
+  const [savingOrderId, setSavingOrderId] = useState<string | null>(null);
+  const seenNotifiedOrderIdsRef = useRef<Set<string>>(new Set());
+
   const [lightboxImages, setLightboxImages] = useState<string[]>([]);
   const [lightboxIndex, setLightboxIndex] = useState(0);
   const [lightboxTitle, setLightboxTitle] = useState('');
@@ -201,16 +391,19 @@ export function App() {
   const pinchStartDistRef = useRef<number | null>(null);
   const pinchStartScaleRef = useRef<number>(1);
 
+  // Seleções do pedido: opção, data do evento e personalização (Tema, Nome e Idade)
   const [selectedOption, setSelectedOption] = useState('');
-  const [customDetails, setCustomDetails] = useState('');
   const [eventDate, setEventDate] = useState('');
+  const [customDetails, setCustomDetails] = useState('');
 
   const [cart, setCart] = useState<CartItem[]>([]);
   const [isCartOpen, setIsCartOpen] = useState(false);
 
   const [user, setUser] = useState<FirebaseUser | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
+  const [showLoginPopUp, setShowLoginPopUp] = useState(false);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
   const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
   const [loginIdentifierInput, setLoginIdentifierInput] = useState('');
@@ -225,6 +418,9 @@ export function App() {
   const [authError, setAuthError] = useState('');
   const [authLoading, setAuthLoading] = useState(false);
   const avatarInputRef = useRef<HTMLInputElement | null>(null);
+  const loginButtonWrapperRef = useRef<HTMLDivElement | null>(null);
+
+  const [toast, setToast] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const [isProfileModalOpen, setIsProfileModalOpen] = useState(false);
   const [profileUsername, setProfileUsername] = useState('');
@@ -237,6 +433,13 @@ export function App() {
   const [profileSuccess, setProfileSuccess] = useState('');
   const [savingProfile, setSavingProfile] = useState(false);
   const editAvatarInputRef = useRef<HTMLInputElement | null>(null);
+
+  const [isUsersModalOpen, setIsUsersModalOpen] = useState(false);
+  const [managedUsers, setManagedUsers] = useState<ManagedUserProfile[]>([]);
+  const [loadingUsers, setLoadingUsers] = useState(false);
+  const [userSearch, setUserSearch] = useState('');
+  const [editingManagedUser, setEditingManagedUser] = useState<ManagedUserProfile | null>(null);
+  const [busyUserId, setBusyUserId] = useState<string | null>(null);
 
   const [isAdminPanelOpen, setIsAdminPanelOpen] = useState(false);
   const [editingProductId, setEditingProductId] = useState<string | null>(null);
@@ -258,6 +461,12 @@ export function App() {
   const streamRef = useRef<MediaStream | null>(null);
 
   useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 4500);
+    return () => clearTimeout(t);
+  }, [toast]);
+
+  useEffect(() => {
     if (isDark) {
       document.documentElement.style.backgroundColor = '#0A090E';
       document.body.style.backgroundColor = '#0A090E';
@@ -272,15 +481,113 @@ export function App() {
       if (searchBoxRef.current && !searchBoxRef.current.contains(event.target as Node)) {
         setIsSearchFocused(false);
       }
+      if (
+        showLoginPopUp &&
+        loginButtonWrapperRef.current &&
+        !loginButtonWrapperRef.current.contains(event.target as Node)
+      ) {
+        setShowLoginPopUp(false);
+      }
     };
     document.addEventListener('mousedown', handleOutsideClick);
     return () => document.removeEventListener('mousedown', handleOutsideClick);
+  }, [showLoginPopUp]);
+
+  const stopReviewCameraStream = () => {
+    if (reviewStreamRef.current) {
+      reviewStreamRef.current.getTracks().forEach((track) => track.stop());
+      reviewStreamRef.current = null;
+    }
+    setIsReviewCameraOpen(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (reviewStreamRef.current) {
+        reviewStreamRef.current.getTracks().forEach((track) => track.stop());
+      }
+    };
+  }, []);
+
+  const triggerLoginConfirmationEmail = async (targetUser: FirebaseUser, nameHint?: string) => {
+    if (!targetUser.email) return;
+    const confirmId = `${targetUser.uid}_${Date.now()}`;
+    const confirmUrl = `${window.location.origin}/?confirmLogin=${encodeURIComponent(confirmId)}`;
+
+    try {
+      await setDoc(doc(db, 'loginConfirmations', confirmId), {
+        uid: targetUser.uid,
+        email: targetUser.email,
+        createdAt: serverTimestamp(),
+        confirmed: false,
+      });
+    } catch {
+      // Continua para disparar o e-mail mesmo se a gravação auxiliar falhar
+    }
+
+    try {
+      const response = await fetch('/api/send-login-confirmation', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: targetUser.email,
+          name: nameHint || targetUser.displayName || '',
+          confirmUrl,
+        }),
+      });
+
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        console.error('Erro ao enviar e-mail de confirmação:', payload);
+        setToast({
+          type: 'err',
+          text: `Login feito, mas o e-mail não foi enviado (${payload?.error || response.status}).`,
+        });
+      } else {
+        setToast({
+          type: 'ok',
+          text: `E-mail de confirmação enviado para ${targetUser.email}.`,
+        });
+      }
+    } catch (err) {
+      console.error('Falha de rede ao enviar e-mail de confirmação:', err);
+      setToast({
+        type: 'err',
+        text: 'Login feito, mas houve falha de conexão ao enviar o e-mail.',
+      });
+    }
+  };
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const confirmId = params.get('confirmLogin');
+    if (!confirmId) return;
+
+    (async () => {
+      try {
+        const ref = doc(db, 'loginConfirmations', confirmId);
+        const snap = await getDoc(ref);
+        if (snap.exists()) {
+          await updateDoc(ref, {
+            confirmed: true,
+            confirmedAt: serverTimestamp(),
+          });
+          setToast({ type: 'ok', text: 'Login confirmado com sucesso!' });
+        }
+      } catch {
+        // Ignora erro se link inválido
+      } finally {
+        const cleanUrl = window.location.origin + window.location.pathname;
+        window.history.replaceState({}, document.title, cleanUrl);
+      }
+    })();
   }, []);
 
   useEffect(() => {
     const unsubAuth = onAuthStateChanged(auth, async (currentUser) => {
       setUser(currentUser);
       if (currentUser) {
+        setShowLoginPopUp(false);
         try {
           const [adminSnap, profileSnap] = await Promise.all([
             getDoc(doc(db, 'admins', currentUser.uid)),
@@ -308,13 +615,317 @@ export function App() {
       } else {
         setIsAdmin(false);
         setUserProfile(null);
+        setOrders([]);
         setIsProfileModalOpen(false);
+        setIsUsersModalOpen(false);
+        setIsOrdersModalOpen(false);
+        setEditingManagedUser(null);
         setIsAdminPanelOpen(false);
         setEditingProductId(null);
+        setShowLoginPopUp(true);
       }
+      setAuthReady(true);
     });
     return () => unsubAuth();
   }, []);
+
+  useEffect(() => {
+    stopReviewCameraStream();
+    if (!selectedProduct) {
+      setProductReviews([]);
+      setReviewRating(5);
+      setReviewComment('');
+      setReviewMedia([]);
+      setEditingReviewId(null);
+      setReplyingReviewId(null);
+      return;
+    }
+
+    const reviewsRef = collection(db, 'products', selectedProduct.id, 'reviews');
+    const unsubReviews = onSnapshot(reviewsRef, (snapshot) => {
+      const parsed: ProductReview[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        const createdMs =
+          typeof data.createdAtMs === 'number'
+            ? data.createdAtMs
+            : data.createdAt?.toMillis
+            ? data.createdAt.toMillis()
+            : 0;
+        const parsedMedia: ReviewMediaItem[] = Array.isArray(data.media)
+          ? data.media.filter((m: any) => m && (m.type === 'image' || m.type === 'video') && m.url)
+          : [];
+        return {
+          id: d.id,
+          userId: data.userId ?? '',
+          authorLabel: data.authorLabel ?? 'Usuário',
+          rating: Math.max(1, Math.min(5, Number(data.rating ?? 5))),
+          comment: data.comment ?? '',
+          media: parsedMedia,
+          adminReply: data.adminReply ?? '',
+          adminReplyUpdatedAtMs: Number(data.adminReplyUpdatedAtMs ?? 0),
+          createdAtMs: createdMs,
+          updatedAtMs: Number(data.updatedAtMs ?? 0),
+        };
+      });
+      parsed.sort((a, b) => b.createdAtMs - a.createdAtMs);
+      setProductReviews(parsed);
+
+      setReplyDrafts((prev) => {
+        const next = { ...prev };
+        parsed.forEach((r) => {
+          if (next[r.id] === undefined) next[r.id] = r.adminReply || '';
+        });
+        return next;
+      });
+    });
+
+    return () => unsubReviews();
+  }, [selectedProduct]);
+
+  useEffect(() => {
+    if (!user) {
+      setOrders([]);
+      return;
+    }
+
+    const ordersRef = collection(db, 'orders');
+    const qOrders = isAdmin
+      ? query(ordersRef, orderBy('createdAtMs', 'desc'))
+      : query(ordersRef, where('userId', '==', user.uid));
+
+    const unsubOrders = onSnapshot(qOrders, (snapshot) => {
+      const parsed: OrderRecord[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        const rawStatus = data.status as OrderStatus;
+        const validStatus: OrderStatus = ORDER_STATUS_OPTIONS.includes(rawStatus)
+          ? rawStatus
+          : 'Preparando';
+        return {
+          id: d.id,
+          orderNumber: data.orderNumber ?? d.id,
+          userId: data.userId ?? '',
+          customerName: data.customerName ?? '',
+          customerUsername: data.customerUsername ?? '',
+          customerEmail: data.customerEmail ?? '',
+          customerPhone: data.customerPhone ?? '',
+          paymentMethod: data.paymentMethod,
+          paymentStatus: data.paymentStatus ?? 'Pago',
+          paymentReference: data.paymentReference ?? '',
+          installments: data.installments ? Number(data.installments) : undefined,
+          adminNotified: Boolean(data.adminNotified ?? true),
+          adminSeen: Boolean(data.adminSeen ?? false),
+          items: Array.isArray(data.items) ? data.items : [],
+          total: Number(data.total ?? 0),
+          status: validStatus,
+          adminNote: data.adminNote ?? '',
+          createdAtMs: Number(data.createdAtMs ?? 0),
+        };
+      });
+      parsed.sort((a, b) => b.createdAtMs - a.createdAtMs);
+
+      if (isAdmin) {
+        const newlyArrived = parsed.filter(
+          (o) => !o.adminSeen && !seenNotifiedOrderIdsRef.current.has(o.id)
+        );
+        if (newlyArrived.length > 0) {
+          newlyArrived.forEach((o) => seenNotifiedOrderIdsRef.current.add(o.id));
+          const latest = newlyArrived[0];
+          setToast({
+            type: 'ok',
+            text:
+              newlyArrived.length === 1
+                ? `Novo pedido pago #${latest.orderNumber} de ${latest.customerName}!`
+                : `${newlyArrived.length} novos pedidos pagos aguardando andamento!`,
+          });
+        }
+      }
+
+      setOrders(parsed);
+
+      setOrderStatusDrafts((prev) => {
+        const next = { ...prev };
+        parsed.forEach((o) => {
+          if (!next[o.id]) next[o.id] = o.status;
+        });
+        return next;
+      });
+      setOrderNoteDrafts((prev) => {
+        const next = { ...prev };
+        parsed.forEach((o) => {
+          if (next[o.id] === undefined) next[o.id] = o.adminNote;
+        });
+        return next;
+      });
+    });
+
+    return () => unsubOrders();
+  }, [user, isAdmin]);
+
+  const markOrdersAsSeenByAdmin = async () => {
+    if (!isAdmin) return;
+    const unseen = orders.filter((o) => !o.adminSeen);
+    if (unseen.length === 0) return;
+
+    await Promise.all(
+      unseen.map((o) =>
+        updateDoc(doc(db, 'orders', o.id), {
+          adminSeen: true,
+        }).catch(() => {})
+      )
+    );
+  };
+
+  const handleOpenOrdersModal = () => {
+    setIsOrdersModalOpen(true);
+    if (isAdmin) {
+      markOrdersAsSeenByAdmin();
+    }
+  };
+
+  const loadAllUsersAndAdmins = async () => {
+    if (!isAdmin) return;
+    setLoadingUsers(true);
+    try {
+      const [usersSnap, adminsSnap] = await Promise.all([
+        getDocs(collection(db, 'users')),
+        getDocs(collection(db, 'admins')),
+      ]);
+
+      const activeAdminIds = new Set<string>();
+      adminsSnap.forEach((d) => {
+        if (d.data()?.active === true) {
+          activeAdminIds.add(d.id);
+        }
+      });
+
+      const list: ManagedUserProfile[] = usersSnap.docs.map((d) => {
+        const data = d.data();
+        return {
+          uid: d.id,
+          username: data.username ?? '',
+          usernameLower: data.usernameLower ?? normalizeUsername(data.username ?? ''),
+          firstName: data.firstName ?? '',
+          lastName: data.lastName ?? '',
+          phone: data.phone ?? '',
+          photoURL: data.photoURL ?? '',
+          email: data.email ?? '',
+          isAdminUser: activeAdminIds.has(d.id),
+        };
+      });
+
+      setManagedUsers(list);
+    } catch (err) {
+      console.error('Erro ao carregar usuários:', err);
+      setToast({ type: 'err', text: 'Não foi possível carregar os perfis de usuários.' });
+    } finally {
+      setLoadingUsers(false);
+    }
+  };
+
+  const handleToggleAdminRole = async (target: ManagedUserProfile) => {
+    if (!isAdmin) return;
+    if (target.uid === user?.uid && target.isAdminUser) {
+      setToast({
+        type: 'err',
+        text: 'Você não pode remover o seu próprio acesso de admin por aqui.',
+      });
+      return;
+    }
+
+    setBusyUserId(target.uid);
+    try {
+      const adminRef = doc(db, 'admins', target.uid);
+      if (target.isAdminUser) {
+        await deleteDoc(adminRef);
+      } else {
+        await setDoc(adminRef, {
+          active: true,
+          email: target.email,
+          username: target.username || '',
+        });
+      }
+
+      setManagedUsers((prev) =>
+        prev.map((item) =>
+          item.uid === target.uid ? { ...item, isAdminUser: !target.isAdminUser } : item
+        )
+      );
+      setToast({
+        type: 'ok',
+        text: !target.isAdminUser
+          ? `${target.firstName || target.username || target.email} agora é administrador.`
+          : `Permissão de administrador removida de ${target.firstName || target.username || target.email}.`,
+      });
+    } catch (err) {
+      console.error('Erro ao alterar cargo de admin:', err);
+      setToast({ type: 'err', text: 'Falha ao atualizar permissão de administrador.' });
+    } finally {
+      setBusyUserId(null);
+    }
+  };
+
+  const handleSaveManagedProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAdmin || !editingManagedUser) return;
+
+    setBusyUserId(editingManagedUser.uid);
+    try {
+      const cleanUsername = (editingManagedUser.username ?? '').trim();
+      const cleanUsernameLower = normalizeUsername(cleanUsername);
+      if (!cleanUsernameLower) {
+        setToast({ type: 'err', text: 'O nome de usuário é obrigatório.' });
+        setBusyUserId(null);
+        return;
+      }
+
+      const previous = managedUsers.find((u) => u.uid === editingManagedUser.uid);
+      const mappingSnap = await getDoc(doc(db, 'usernames', cleanUsernameLower));
+      if (mappingSnap.exists() && mappingSnap.data()?.uid !== editingManagedUser.uid) {
+        setToast({ type: 'err', text: 'Esse nome de usuário já está em uso.' });
+        setBusyUserId(null);
+        return;
+      }
+
+      if (previous?.usernameLower && previous.usernameLower !== cleanUsernameLower) {
+        await deleteDoc(doc(db, 'usernames', previous.usernameLower)).catch(() => {});
+      }
+
+      await setDoc(doc(db, 'usernames', cleanUsernameLower), {
+        uid: editingManagedUser.uid,
+        email: editingManagedUser.email.trim(),
+        username: cleanUsername,
+      });
+
+      const updatedData: UserProfile = {
+        username: cleanUsername,
+        usernameLower: cleanUsernameLower,
+        firstName: editingManagedUser.firstName.trim(),
+        lastName: editingManagedUser.lastName.trim(),
+        phone: editingManagedUser.phone.trim(),
+        photoURL: editingManagedUser.photoURL,
+        email: editingManagedUser.email.trim(),
+      };
+
+      await setDoc(doc(db, 'users', editingManagedUser.uid), updatedData, { merge: true });
+
+      if (editingManagedUser.uid === user?.uid) {
+        setUserProfile(updatedData);
+      }
+
+      setManagedUsers((prev) =>
+        prev.map((item) =>
+          item.uid === editingManagedUser.uid ? { ...item, ...updatedData } : item
+        )
+      );
+      setEditingManagedUser(null);
+      setToast({ type: 'ok', text: 'Perfil atualizado com sucesso!' });
+    } catch (err) {
+      console.error('Erro ao salvar perfil do usuário:', err);
+      setToast({ type: 'err', text: 'Não foi possível salvar as alterações do perfil.' });
+    } finally {
+      setBusyUserId(null);
+    }
+  };
 
   useEffect(() => {
     const colRef = collection(db, 'products');
@@ -531,8 +1142,86 @@ export function App() {
     stopCameraStream();
   };
 
+  const handleReviewGallerySelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    if (files.length === 0) return;
+    try {
+      const compressed = await Promise.all(files.map((f) => fileToCompressedDataUrl(f, 720, 0.72)));
+      setReviewMedia((prev) => [...prev, ...compressed.map((url) => ({ type: 'image' as const, url }))]);
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleReviewVideoSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 8 * 1024 * 1024) {
+      setToast({ type: 'err', text: 'Escolha um vídeo de até 8 MB.' });
+      e.target.value = '';
+      return;
+    }
+    try {
+      const dataUrl = await fileToDataUrl(file);
+      setReviewMedia((prev) => [...prev, { type: 'video', url: dataUrl }]);
+    } finally {
+      e.target.value = '';
+    }
+  };
+
+  const handleOpenReviewCamera = async () => {
+    const isMobile = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+    if (isMobile || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      reviewMobileCameraInputRef.current?.click();
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment' },
+        audio: false,
+      });
+      reviewStreamRef.current = stream;
+      setIsReviewCameraOpen(true);
+      setTimeout(() => {
+        if (reviewVideoRef.current) {
+          reviewVideoRef.current.srcObject = stream;
+          reviewVideoRef.current.play().catch(() => {});
+        }
+      }, 60);
+    } catch {
+      reviewMobileCameraInputRef.current?.click();
+    }
+  };
+
+  const handleCaptureReviewPhoto = () => {
+    const video = reviewVideoRef.current;
+    if (!video || video.videoWidth === 0) return;
+
+    const maxWidth = 720;
+    const scale = video.videoWidth > maxWidth ? maxWidth / video.videoWidth : 1;
+    const width = Math.round(video.videoWidth * scale);
+    const height = Math.round(video.videoHeight * scale);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.drawImage(video, 0, 0, width, height);
+      const captured = canvas.toDataURL('image/jpeg', 0.72);
+      setReviewMedia((prev) => [...prev, { type: 'image', url: captured }]);
+    }
+    stopReviewCameraStream();
+  };
+
+  const handleRemoveReviewMedia = (idxToRemove: number) => {
+    setReviewMedia((prev) => prev.filter((_, i) => i !== idxToRemove));
+  };
+
   const totalItems = cart.reduce((acc, item) => acc + item.quantity, 0);
   const totalPrice = cart.reduce((acc, item) => acc + item.product.price * item.quantity, 0);
+  const unseenAdminOrdersCount = isAdmin ? orders.filter((o) => !o.adminSeen).length : 0;
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
@@ -555,6 +1244,18 @@ export function App() {
       item.category.toLowerCase().includes(normalizedQuery) ||
       item.description.toLowerCase().includes(normalizedQuery);
     return matchesCategory && matchesSearch;
+  });
+
+  const filteredManagedUsers = managedUsers.filter((u) => {
+    const term = userSearch.trim().toLowerCase();
+    if (!term) return true;
+    return (
+      u.firstName.toLowerCase().includes(term) ||
+      u.lastName.toLowerCase().includes(term) ||
+      (u.username || '').toLowerCase().includes(term) ||
+      u.email.toLowerCase().includes(term) ||
+      (u.phone || '').toLowerCase().includes(term)
+    );
   });
 
   const resetProductForm = () => {
@@ -670,8 +1371,8 @@ export function App() {
       const cleanPhone = profilePhone.trim();
       const cleanEmail = profileEmail.trim();
 
-      if (!cleanUsernameLower || !cleanFirst || !cleanLast || !cleanPhone || !cleanEmail) {
-        setProfileError('Preencha nome de usuário, nome, sobrenome, telefone e e-mail.');
+      if (!cleanUsernameLower || !cleanEmail) {
+        setProfileError('O nome de usuário e o e-mail são obrigatórios.');
         setSavingProfile(false);
         return;
       }
@@ -728,35 +1429,380 @@ export function App() {
     setSelectedProduct(product);
     setSelectedProductImgIdx(startImgIdx);
     setSelectedOption(product.options[0] || '');
-    setCustomDetails('');
     setEventDate('');
+    setCustomDetails('');
+    setReviewRating(5);
+    setReviewComment('');
+    setReviewMedia([]);
+    setEditingReviewId(null);
+    setReplyingReviewId(null);
   };
 
-  const buildCustomerInfoLines = () => {
+  const openPaymentModal = (payload: CheckoutPayload) => {
+    if (!user) {
+      setToast({ type: 'err', text: 'Faça login para realizar o pagamento e gerar seu pedido.' });
+      setIsAuthModalOpen(true);
+      return;
+    }
+    const defaultHolder = [userProfile?.firstName, userProfile?.lastName].filter(Boolean).join(' ').trim();
+    const generatedTxCode = `SR${Date.now().toString(36).toUpperCase().slice(-8)}`;
+
+    setPendingCheckout(payload);
+    setPaymentMethod('pix');
+    setInstallments(1);
+    setPixTxCode(generatedTxCode);
+    setPixReceiptInput('');
+    setPixConfirmedAmountInput(payload.total.toFixed(2).replace('.', ','));
+    setPixAmountAcknowledged(false);
+    setCopiedPixCode(false);
+    setCardHolderInput(defaultHolder);
+    setCardNumberInput('');
+    setCardExpiryInput('');
+    setCardCvvInput('');
+    setPaymentError('');
+  };
+
+  const handleCopyPixPayload = async (pixPayload: string) => {
+    try {
+      await navigator.clipboard.writeText(pixPayload);
+      setCopiedPixCode(true);
+      setToast({ type: 'ok', text: 'Código Pix Copia e Cola copiado!' });
+      setTimeout(() => setCopiedPixCode(false), 2500);
+    } catch {
+      setToast({ type: 'err', text: 'Não foi possível copiar automaticamente.' });
+    }
+  };
+
+  const validatePaymentInput = (expectedTotal: number): { valid: boolean; reference: string; errorMsg?: string } => {
+    if (paymentMethod === 'pix') {
+      if (!pixAmountAcknowledged) {
+        return {
+          valid: false,
+          reference: '',
+          errorMsg: `Marque a confirmação de ciência do valor exato de R$ ${expectedTotal.toFixed(2).replace('.', ',')} gerado no QR Code Pix.`,
+        };
+      }
+
+      const parsedConfirmedAmount = parseFloat(
+        pixConfirmedAmountInput.replace(/\s+/g, '').replace(',', '.')
+      );
+      if (Number.isNaN(parsedConfirmedAmount) || Math.abs(parsedConfirmedAmount - expectedTotal) > 0.01) {
+        return {
+          valid: false,
+          reference: '',
+          errorMsg: `O valor informado (R$ ${Number.isNaN(parsedConfirmedAmount) ? '0,00' : parsedConfirmedAmount.toFixed(2).replace('.', ',')}) não confere com o valor do QR Code Pix (R$ ${expectedTotal.toFixed(2).replace('.', ',')}).`,
+        };
+      }
+
+      const receiptClean = pixReceiptInput.trim();
+      if (receiptClean.length < 4) {
+        return {
+          valid: false,
+          reference: '',
+          errorMsg: 'Informe o código/ID do comprovante Pix (mínimo 4 caracteres) após realizar a transferência.',
+        };
+      }
+
+      return {
+        valid: true,
+        reference: `PIX-R$${expectedTotal.toFixed(2).replace('.', ',')}-${receiptClean.toUpperCase()}`,
+      };
+    }
+
+    const holderClean = cardHolderInput.trim();
+    const digitsOnly = cardNumberInput.replace(/\D/g, '');
+    const expiryClean = cardExpiryInput.trim();
+    const cvvDigits = cardCvvInput.replace(/\D/g, '');
+
+    if (holderClean.length < 3) {
+      return {
+        valid: false,
+        reference: '',
+        errorMsg: 'Informe o nome completo como está no cartão.',
+      };
+    }
+    if (digitsOnly.length < 13 || digitsOnly.length > 19) {
+      return {
+        valid: false,
+        reference: '',
+        errorMsg: 'Número de cartão de crédito inválido.',
+      };
+    }
+    if (!/^(0[1-9]|1[0-2])\/(\d{2}|\d{4})$/.test(expiryClean)) {
+      return {
+        valid: false,
+        reference: '',
+        errorMsg: 'Validade inválida. Use o formato MM/AA.',
+      };
+    }
+    if (cvvDigits.length < 3 || cvvDigits.length > 4) {
+      return {
+        valid: false,
+        reference: '',
+        errorMsg: 'Código de segurança (CVV) inválido.',
+      };
+    }
+
+    const last4 = digitsOnly.slice(-4);
+    return { valid: true, reference: `CARD-••••-${last4}` };
+  };
+
+  const userExistingReview = user
+    ? productReviews.find((r) => r.userId === user.uid) ?? null
+    : null;
+
+  const startEditingOwnReview = (rev: ProductReview) => {
+    setEditingReviewId(rev.id);
+    setReviewRating(rev.rating);
+    setReviewComment(rev.comment);
+    setReviewMedia(rev.media || []);
+  };
+
+  const cancelEditingOwnReview = () => {
+    setEditingReviewId(null);
+    setReviewRating(5);
+    setReviewComment('');
+    setReviewMedia([]);
+    stopReviewCameraStream();
+  };
+
+  const handleSaveReview = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedProduct) return;
+    if (!user) {
+      setToast({ type: 'err', text: 'Faça login para avaliar e comentar.' });
+      setIsAuthModalOpen(true);
+      return;
+    }
+
+    if (!editingReviewId && userExistingReview) {
+      setToast({
+        type: 'err',
+        text: 'Você já possui um comentário neste produto. Use Editar no seu comentário.',
+      });
+      return;
+    }
+
+    const trimmedComment = reviewComment.trim();
+    if (!trimmedComment && reviewMedia.length === 0) {
+      setToast({ type: 'err', text: 'Escreva um comentário ou anexe foto/vídeo antes de enviar.' });
+      return;
+    }
+
+    setSubmittingReview(true);
+    try {
+      const authorLabel = userProfile?.firstName?.trim()
+        ? [userProfile.firstName.trim(), userProfile.lastName?.trim()].filter(Boolean).join(' ')
+        : userProfile?.username
+        ? `@${userProfile.username}`
+        : user.email || 'Usuário';
+
+      const nowMs = Date.now();
+      let updatedList: ProductReview[] = [];
+
+      if (editingReviewId) {
+        await updateDoc(doc(db, 'products', selectedProduct.id, 'reviews', editingReviewId), {
+          rating: reviewRating,
+          comment: trimmedComment,
+          media: reviewMedia,
+          updatedAtMs: nowMs,
+        });
+        updatedList = productReviews.map((r) =>
+          r.id === editingReviewId
+            ? {
+                ...r,
+                rating: reviewRating,
+                comment: trimmedComment,
+                media: reviewMedia,
+                updatedAtMs: nowMs,
+              }
+            : r
+        );
+        setToast({ type: 'ok', text: 'Seu comentário foi atualizado!' });
+        setEditingReviewId(null);
+      } else {
+        const docRef = await addDoc(collection(db, 'products', selectedProduct.id, 'reviews'), {
+          userId: user.uid,
+          authorLabel,
+          rating: reviewRating,
+          comment: trimmedComment,
+          media: reviewMedia,
+          adminReply: '',
+          adminReplyUpdatedAtMs: 0,
+          createdAtMs: nowMs,
+          updatedAtMs: nowMs,
+          createdAt: serverTimestamp(),
+        });
+        updatedList = [
+          {
+            id: docRef.id,
+            userId: user.uid,
+            authorLabel,
+            rating: reviewRating,
+            comment: trimmedComment,
+            media: reviewMedia,
+            adminReply: '',
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs,
+          },
+          ...productReviews,
+        ];
+        setToast({ type: 'ok', text: 'Comentário publicado com sucesso!' });
+      }
+
+      if (updatedList.length > 0) {
+        const avgRating =
+          updatedList.reduce((acc, r) => acc + r.rating, 0) / updatedList.length;
+        await updateDoc(doc(db, 'products', selectedProduct.id), {
+          rating: Number(avgRating.toFixed(1)),
+        }).catch(() => {});
+      }
+
+      setReviewComment('');
+      setReviewRating(5);
+      setReviewMedia([]);
+      stopReviewCameraStream();
+    } catch (err) {
+      console.error('Erro ao salvar avaliação:', err);
+      setToast({ type: 'err', text: 'Não foi possível salvar seu comentário.' });
+    } finally {
+      setSubmittingReview(false);
+    }
+  };
+
+  const handleSaveAdminReply = async (reviewId: string) => {
+    if (!isAdmin || !selectedProduct) return;
+    const replyText = (replyDrafts[reviewId] ?? '').trim();
+    setSavingReplyId(reviewId);
+    try {
+      await updateDoc(doc(db, 'products', selectedProduct.id, 'reviews', reviewId), {
+        adminReply: replyText,
+        adminReplyUpdatedAtMs: Date.now(),
+      });
+      setReplyingReviewId(null);
+      setToast({
+        type: 'ok',
+        text: replyText ? 'Resposta do administrador salva!' : 'Resposta removida.',
+      });
+    } catch (err) {
+      console.error('Erro ao responder comentário:', err);
+      setToast({ type: 'err', text: 'Não foi possível salvar a resposta.' });
+    } finally {
+      setSavingReplyId(null);
+    }
+  };
+
+  const createUniqueOrderInFirestore = async (
+    items: OrderItemSummary[],
+    orderTotal: number,
+    paymentInfo: {
+      paymentMethod: PaymentMethod;
+      paymentStatus: PaymentStatus;
+      paymentReference: string;
+      installments?: number;
+    }
+  ): Promise<OrderRecord> => {
+    let orderCode = generateOrderCode();
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const existingSnap = await getDocs(
+        query(collection(db, 'orders'), where('orderNumber', '==', orderCode))
+      );
+      if (existingSnap.empty) break;
+      orderCode = generateOrderCode();
+    }
+
     const fullName = [userProfile?.firstName, userProfile?.lastName].filter(Boolean).join(' ').trim();
-    const lines: string[] = [];
-    if (fullName) lines.push(`👤 *Cliente:* ${fullName}`);
-    if (userProfile?.username) lines.push(`🏷️ *Usuário:* @${userProfile.username}`);
-    if (userProfile?.phone) lines.push(`📱 *Telefone:* ${userProfile.phone}`);
-    if (user?.email) lines.push(`✉️ *E-mail:* ${user.email}`);
-    return lines.length > 0 ? `${lines.join('\n')}\n` : '';
+    const createdAtMs = Date.now();
+    const payload = {
+      orderNumber: orderCode,
+      userId: user?.uid || 'guest',
+      customerName: fullName || (userProfile?.username ? `@${userProfile.username}` : user?.email || 'Cliente'),
+      customerUsername: userProfile?.username || '',
+      customerEmail: user?.email || userProfile?.email || '',
+      customerPhone: userProfile?.phone || '',
+      paymentMethod: paymentInfo.paymentMethod,
+      paymentStatus: paymentInfo.paymentStatus,
+      paymentReference: paymentInfo.paymentReference,
+      ...(paymentInfo.paymentMethod === 'credit_card'
+        ? { installments: paymentInfo.installments || 1 }
+        : {}),
+      adminNotified: true,
+      adminSeen: false,
+      items,
+      total: orderTotal,
+      status: 'Preparando' as OrderStatus,
+      adminNote: '',
+      createdAtMs,
+      createdAt: serverTimestamp(),
+    };
+
+    const docRef = await addDoc(collection(db, 'orders'), payload);
+    return {
+      id: docRef.id,
+      ...payload,
+    };
   };
 
-  const handleWhatsAppOrder = () => {
+  const handleConfirmValidatedPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingCheckout || processingPayment) return;
+
+    const validation = validatePaymentInput(pendingCheckout.total);
+    if (!validation.valid) {
+      setPaymentError(validation.errorMsg || 'Verifique os dados do pagamento.');
+      return;
+    }
+
+    setPaymentError('');
+    setProcessingPayment(true);
+
+    try {
+      const createdOrder = await createUniqueOrderInFirestore(
+        pendingCheckout.items,
+        pendingCheckout.total,
+        {
+          paymentMethod,
+          paymentStatus: 'Pago',
+          paymentReference: validation.reference,
+          installments,
+        }
+      );
+
+      if (pendingCheckout.clearCartOnSuccess) {
+        setCart([]);
+        setIsCartOpen(false);
+      }
+      setPendingCheckout(null);
+      setToast({
+        type: 'ok',
+        text: `Pagamento validado! Pedido #${createdOrder.orderNumber} gerado e enviado para andamento.`,
+      });
+    } catch (err) {
+      console.error('Erro ao validar pagamento e gerar pedido:', err);
+      setPaymentError('Não foi possível concluir o pagamento e gerar o pedido. Tente novamente.');
+    } finally {
+      setProcessingPayment(false);
+    }
+  };
+
+  const handleBuyNowFromModal = () => {
     if (!selectedProduct) return;
 
-    const clientBlock = buildCustomerInfoLines();
-    const message = `Olá, *SR Produções e Eventos*! ✨\nGostaria de fazer um pedido pelo site:\n\n` +
-      clientBlock +
-      `🛍️ *Produto:* ${selectedProduct.name}\n` +
-      `🎨 *Opção:* ${selectedOption}\n` +
-      `💰 *Valor:* R$ ${selectedProduct.price.toFixed(2).replace('.', ',')}\n` +
-      `📅 *Data do Evento:* ${eventDate ? eventDate.split('-').reverse().join('/') : 'A combinar'}\n` +
-      `📝 *Personalização (Tema/Nome):* ${customDetails || 'Padrão'}\n\n` +
-      `Poderiam confirmar a disponibilidade na agenda?`;
+    const singleItem: OrderItemSummary = {
+      productId: selectedProduct.id,
+      productName: selectedProduct.name,
+      option: selectedOption || selectedProduct.options[0] || 'Padrão',
+      eventDate,
+      customDetails,
+      quantity: 1,
+      unitPrice: selectedProduct.price,
+    };
 
-    const url = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(message)}`;
-    window.open(url, '_blank');
+    setSelectedProduct(null);
+    openPaymentModal({
+      items: [singleItem],
+      total: selectedProduct.price,
+    });
   };
 
   const handleAddToCart = () => {
@@ -765,7 +1811,7 @@ export function App() {
     const newItem: CartItem = {
       cartId: `${selectedProduct.id}-${selectedOption}-${eventDate}-${customDetails}-${Date.now()}`,
       product: selectedProduct,
-      option: selectedOption,
+      option: selectedOption || selectedProduct.options[0] || 'Padrão',
       eventDate,
       customDetails,
       quantity: 1,
@@ -790,34 +1836,53 @@ export function App() {
     setCart((prev) => prev.filter((item) => item.cartId !== cartId));
   };
 
-  const handleSendCartWhatsApp = () => {
+  const handleCheckoutCartOnSite = () => {
     if (cart.length === 0) return;
 
-    const itemsText = cart
-      .map((item, idx) => {
-        const subtotal = (item.product.price * item.quantity).toFixed(2).replace('.', ',');
-        const dateFormatted = item.eventDate ? item.eventDate.split('-').reverse().join('/') : 'A combinar';
-        return (
-          `${idx + 1}. *${item.product.name}* (x${item.quantity})\n` +
-          `   • Opção: ${item.option}\n` +
-          `   • Data: ${dateFormatted}\n` +
-          `   • Personalização: ${item.customDetails || 'Padrão'}\n` +
-          `   • Subtotal: R$ ${subtotal}`
-        );
-      })
-      .join('\n\n');
+    const itemsSummary: OrderItemSummary[] = cart.map((item) => ({
+      productId: item.product.id,
+      productName: item.product.name,
+      option: item.option,
+      eventDate: item.eventDate,
+      customDetails: item.customDetails,
+      quantity: item.quantity,
+      unitPrice: item.product.price,
+    }));
 
-    const totalFormatted = totalPrice.toFixed(2).replace('.', ',');
-    const clientBlock = buildCustomerInfoLines();
-    const message =
-      `Olá, *SR Produções e Eventos*! ✨\nGostaria de enviar meu pedido completo:\n\n` +
-      clientBlock +
-      `${itemsText}\n\n` +
-      `💰 *Total Estimado:* R$ ${totalFormatted}\n` +
-      `Poderiam confirmar a disponibilidade na agenda?`;
+    openPaymentModal({
+      items: itemsSummary,
+      total: totalPrice,
+      clearCartOnSuccess: true,
+    });
+  };
 
-    const url = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent(message)}`;
-    window.open(url, '_blank');
+  const handleSaveOrderProgress = async (orderId: string) => {
+    if (!isAdmin) return;
+    const nextStatus = orderStatusDrafts[orderId] || 'Preparando';
+    const nextNote = (orderNoteDrafts[orderId] ?? '').trim();
+
+    setSavingOrderId(orderId);
+    try {
+      await updateDoc(doc(db, 'orders', orderId), {
+        status: nextStatus,
+        adminNote: nextNote,
+        adminSeen: true,
+        updatedAtMs: Date.now(),
+      });
+      setToast({ type: 'ok', text: `Status atualizado para "${nextStatus}".` });
+    } catch (err) {
+      console.error('Erro ao atualizar andamento do pedido:', err);
+      setToast({ type: 'err', text: 'Não foi possível atualizar o status do pedido.' });
+    } finally {
+      setSavingOrderId(null);
+    }
+  };
+
+  const toggleOrderDetails = (orderId: string) => {
+    setExpandedOrderIds((prev) => ({
+      ...prev,
+      [orderId]: !prev[orderId],
+    }));
   };
 
   const resetAuthFields = () => {
@@ -876,7 +1941,11 @@ export function App() {
           setAuthLoading(false);
           return;
         }
-        await signInWithEmailAndPassword(auth, resolvedEmail, passwordInput);
+        const cred = await signInWithEmailAndPassword(auth, resolvedEmail, passwordInput);
+        setIsAuthModalOpen(false);
+        setShowLoginPopUp(false);
+        resetAuthFields();
+        await triggerLoginConfirmationEmail(cred.user);
       } else {
         const cleanUsername = usernameInput.trim();
         const cleanUsernameLower = normalizeUsername(cleanUsername);
@@ -885,8 +1954,8 @@ export function App() {
         const cleanPhone = phoneInput.trim();
         const trimmedEmail = emailInput.trim();
 
-        if (!cleanUsernameLower || !cleanFirst || !cleanLast || !cleanPhone) {
-          setAuthError('Preencha nome de usuário, nome, sobrenome e telefone para criar a conta.');
+        if (!cleanUsernameLower) {
+          setAuthError('O nome de usuário é obrigatório para criar a conta.');
           setAuthLoading(false);
           return;
         }
@@ -917,9 +1986,11 @@ export function App() {
           }),
         ]);
         setUserProfile(profileData);
+        setIsAuthModalOpen(false);
+        setShowLoginPopUp(false);
+        resetAuthFields();
+        await triggerLoginConfirmationEmail(cred.user, cleanFirst || cleanUsername);
       }
-      setIsAuthModalOpen(false);
-      resetAuthFields();
     } catch (err: any) {
       const code = err?.code ? ` (${err.code})` : '';
       setAuthError(`Não foi possível autenticar${code}. Confira os dados informados.`);
@@ -984,12 +2055,13 @@ export function App() {
     await deleteDoc(doc(db, 'products', productId));
   };
 
-  const displayAccountLabel = isAdmin
+  const trimmedFirstName = userProfile?.firstName?.trim() ?? '';
+  const displayAccountLabel = trimmedFirstName
+    ? trimmedFirstName
+    : userProfile?.username?.trim()
+    ? `@${userProfile.username.trim()}`
+    : isAdmin
     ? 'Admin'
-    : userProfile?.username
-    ? `@${userProfile.username}`
-    : userProfile?.firstName
-    ? userProfile.firstName
     : 'Comprador';
 
   const selectedModalImages = selectedProduct
@@ -997,6 +2069,32 @@ export function App() {
       ? selectedProduct.images
       : [selectedProduct.image]
     : [];
+
+  const averageReviewRating =
+    productReviews.length > 0
+      ? (
+          productReviews.reduce((acc, r) => acc + r.rating, 0) / productReviews.length
+        ).toFixed(1)
+      : selectedProduct?.rating.toFixed(1) ?? '5.0';
+
+  const getStatusBadgeStyle = (status: OrderStatus) => {
+    switch (status) {
+      case 'Pronto':
+        return 'bg-emerald-500/20 text-emerald-300 border-emerald-500/35';
+      case 'Entregue':
+        return 'bg-sky-500/20 text-sky-300 border-sky-500/35';
+      case 'Falta informações':
+        return 'bg-amber-500/20 text-amber-300 border-amber-500/35';
+      case 'Preparando':
+      default:
+        return 'bg-purple-500/20 text-purple-200 border-purple-500/35';
+    }
+  };
+
+  const reviewPhotoUrls = reviewMedia.filter((m) => m.type === 'image').map((m) => m.url);
+  const pixPayloadString = pendingCheckout
+    ? buildPixBrCode(pendingCheckout.total, pixTxCode)
+    : '';
 
   return (
     <div
@@ -1111,7 +2209,58 @@ export function App() {
 
           <div className="order-3 md:order-none w-full md:w-auto flex flex-wrap items-center justify-center md:justify-end gap-2">
             {user ? (
-              <div className="flex items-center gap-1.5">
+              <div className="flex flex-wrap items-center justify-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleOpenOrdersModal}
+                  title={
+                    isAdmin
+                      ? 'Conferir detalhes e dar andamento nos pedidos'
+                      : 'Ver detalhes e andamento dos meus pedidos'
+                  }
+                  className={`relative flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold border transition-all cursor-pointer ${
+                    isAdmin && unseenAdminOrdersCount > 0
+                      ? 'bg-emerald-500/20 text-emerald-200 border-emerald-400/50 hover:bg-emerald-500/30'
+                      : isDark
+                      ? 'bg-[#16141F] text-purple-200 border-white/10 hover:bg-[#1F1C2B]'
+                      : 'bg-white text-purple-900/85 border-purple-100 hover:bg-purple-50'
+                  }`}
+                >
+                  {isAdmin && unseenAdminOrdersCount > 0 ? (
+                    <BellRing className="w-3.5 h-3.5 text-emerald-300 animate-pulse" />
+                  ) : (
+                    <ClipboardList className="w-3.5 h-3.5 text-purple-400" />
+                  )}
+                  <span>
+                    {isAdmin
+                      ? unseenAdminOrdersCount > 0
+                        ? `Pedidos (${orders.length}) • ${unseenAdminOrdersCount} novo${unseenAdminOrdersCount > 1 ? 's' : ''}`
+                        : `Pedidos (${orders.length})`
+                      : `Meus Pedidos (${orders.length})`}
+                  </span>
+                </button>
+
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUserSearch('');
+                      setEditingManagedUser(null);
+                      setIsUsersModalOpen(true);
+                      loadAllUsersAndAdmins();
+                    }}
+                    title="Gerenciar perfis e permissões de administrador"
+                    className={`flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold border transition-all cursor-pointer ${
+                      isDark
+                        ? 'bg-purple-500/15 text-purple-200 border-purple-400/35 hover:bg-purple-500/25'
+                        : 'bg-purple-50 text-purple-900 border-purple-200 hover:bg-purple-100'
+                    }`}
+                  >
+                    <Users className="w-3.5 h-3.5 text-purple-400" />
+                    <span>Perfis / Admins</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={handleOpenProfileModal}
@@ -1148,21 +2297,65 @@ export function App() {
                 </button>
               </div>
             ) : (
-              <button
-                type="button"
-                onClick={() => {
-                  resetAuthFields();
-                  setIsAuthModalOpen(true);
-                }}
-                className={`flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold border transition-all cursor-pointer ${
-                  isDark
-                    ? 'bg-[#16141F] text-purple-200 border-white/10 hover:bg-[#1F1C2B]'
-                    : 'bg-white text-purple-900/80 border-purple-100 hover:bg-purple-50'
-                }`}
-              >
-                <User className="w-3.5 h-3.5 text-purple-400" />
-                <span>Entrar</span>
-              </button>
+              <div ref={loginButtonWrapperRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowLoginPopUp(false);
+                    resetAuthFields();
+                    setIsAuthModalOpen(true);
+                  }}
+                  className={`flex items-center gap-1.5 px-3.5 py-2 rounded-full text-xs font-semibold border transition-all cursor-pointer ${
+                    isDark
+                      ? 'bg-[#16141F] text-purple-200 border-white/10 hover:bg-[#1F1C2B]'
+                      : 'bg-white text-purple-900/80 border-purple-100 hover:bg-purple-50'
+                  }`}
+                >
+                  <User className="w-3.5 h-3.5 text-purple-400" />
+                  <span>Entrar</span>
+                </button>
+
+                {authReady && showLoginPopUp && !isAuthModalOpen && (
+                  <div
+                    role="dialog"
+                    aria-label="Convite de login"
+                    className={`absolute right-0 mt-2 w-56 rounded-2xl p-3 border shadow-xl backdrop-blur-md z-50 transition-all ${
+                      isDark
+                        ? 'bg-[#14121B]/55 border-white/15 text-zinc-100 shadow-black/40'
+                        : 'bg-white/55 border-purple-200/70 text-[#2D223C] shadow-purple-900/10'
+                    }`}
+                  >
+                    <p className="text-xs font-semibold mb-2">
+                      Gostaria de fazer login?
+                    </p>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowLoginPopUp(false);
+                          resetAuthFields();
+                          setAuthMode('login');
+                          setIsAuthModalOpen(true);
+                        }}
+                        className="flex-1 py-1.5 px-2.5 rounded-full bg-sr-gradient text-white text-[11px] font-semibold shadow-xs hover:opacity-95 transition-opacity cursor-pointer"
+                      >
+                        Sim
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowLoginPopUp(false)}
+                        className={`flex-1 py-1.5 px-2.5 rounded-full border text-[11px] font-medium transition-colors cursor-pointer ${
+                          isDark
+                            ? 'border-white/15 bg-black/25 text-zinc-200 hover:bg-black/40'
+                            : 'border-purple-200/80 bg-white/50 text-purple-950 hover:bg-white/80'
+                        }`}
+                      >
+                        Não
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
             )}
 
             <button
@@ -1187,22 +2380,6 @@ export function App() {
                 </>
               )}
             </button>
-
-            <div
-              className={`hidden lg:flex items-center gap-3 text-xs px-4 py-2 rounded-full border ${
-                isDark
-                  ? 'bg-[#16141F] border-white/10 text-zinc-300'
-                  : 'bg-purple-50/80 border-transparent text-purple-600/80'
-              }`}
-            >
-              <span className="flex items-center gap-1 font-medium">
-                <QrCode className="w-3.5 h-3.5 text-pink-400" /> Pix
-              </span>
-              <span className={isDark ? 'text-white/15' : 'text-purple-200'}>|</span>
-              <span className="flex items-center gap-1 font-medium">
-                <CreditCard className="w-3.5 h-3.5 text-indigo-400" /> Cartão
-              </span>
-            </div>
           </div>
         </div>
       </header>
@@ -1427,6 +2604,801 @@ export function App() {
         </div>
       </main>
 
+      {/* Modal de Pagamento pelo Site (QR Code Pix no Valor Selecionado + Validação do Valor ou Cartão) */}
+      {pendingCheckout && (
+        <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            className={`rounded-3xl max-w-lg w-full max-h-[92vh] overflow-y-auto p-6 border shadow-2xl ${
+              isDark ? 'bg-[#14121B] border-white/10 text-zinc-100' : 'bg-white border-purple-100 text-gray-800'
+            }`}
+          >
+            <div className="flex items-center justify-between pb-3 mb-4 border-b border-purple-500/15">
+              <div>
+                <span className="text-[11px] font-bold uppercase tracking-wider text-purple-400 flex items-center gap-1">
+                  <Lock className="w-3 h-3" /> Pagamento Seguro pelo Site
+                </span>
+                <h3 className="font-bold text-lg">Confirmar e Validar Pagamento</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingCheckout(null)}
+                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleConfirmValidatedPayment} className="space-y-4 text-xs">
+              <div
+                className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
+                  isDark ? 'bg-[#1C1926] border-white/10' : 'bg-purple-50/50 border-purple-100'
+                }`}
+              >
+                <div>
+                  <p className="font-semibold">
+                    {pendingCheckout.items.length === 1
+                      ? `${pendingCheckout.items[0].quantity}x ${pendingCheckout.items[0].productName}`
+                      : `${pendingCheckout.items.reduce((acc, i) => acc + i.quantity, 0)} itens no pedido`}
+                  </p>
+                  <p className="text-[11px] opacity-75 mt-0.5">
+                    Valor selecionado e confirmado para gerar o número do pedido.
+                  </p>
+                </div>
+                <span className="text-lg font-bold text-sr-gradient shrink-0">
+                  R$ {pendingCheckout.total.toFixed(2).replace('.', ',')}
+                </span>
+              </div>
+
+              <div className="space-y-2">
+                <label className="block font-bold text-sm">Forma de pagamento</label>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPaymentMethod('pix');
+                      setPaymentError('');
+                    }}
+                    className={`p-3 rounded-2xl border flex items-center justify-center gap-2 font-semibold transition-all cursor-pointer ${
+                      paymentMethod === 'pix'
+                        ? 'border-purple-500 bg-purple-500/15 text-purple-200 ring-1 ring-purple-400/40'
+                        : isDark
+                        ? 'border-white/10 bg-[#1C1926] text-zinc-300 hover:border-purple-400/30'
+                        : 'border-purple-100 bg-purple-50/40 text-gray-700 hover:border-purple-300'
+                    }`}
+                  >
+                    <QrCode className="w-4 h-4 text-purple-400" />
+                    <span>Pix (QR Code)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPaymentMethod('credit_card');
+                      setPaymentError('');
+                    }}
+                    className={`p-3 rounded-2xl border flex items-center justify-center gap-2 font-semibold transition-all cursor-pointer ${
+                      paymentMethod === 'credit_card'
+                        ? 'border-purple-500 bg-purple-500/15 text-purple-200 ring-1 ring-purple-400/40'
+                        : isDark
+                        ? 'border-white/10 bg-[#1C1926] text-zinc-300 hover:border-purple-400/30'
+                        : 'border-purple-100 bg-purple-50/40 text-gray-700 hover:border-purple-300'
+                    }`}
+                  >
+                    <CreditCard className="w-4 h-4 text-pink-400" />
+                    <span>Cartão de crédito</span>
+                  </button>
+                </div>
+
+                {paymentMethod === 'pix' ? (
+                  <div
+                    className={`p-4 rounded-2xl border space-y-3 text-[11px] leading-relaxed ${
+                      isDark ? 'bg-[#1C1926] border-white/10 text-zinc-300' : 'bg-purple-50/50 border-purple-100 text-gray-700'
+                    }`}
+                  >
+                    <div className="flex flex-col sm:flex-row items-center gap-4">
+                      <div className="p-2.5 rounded-2xl bg-white shrink-0 shadow-xs">
+                        <QRCodeSVG value={pixPayloadString} size={136} level="M" />
+                      </div>
+                      <div className="flex-1 space-y-1.5 text-center sm:text-left">
+                        <p className="text-[11px] uppercase tracking-wider font-bold text-purple-400">
+                          QR Code Pix Gerado
+                        </p>
+                        <p className="text-xl font-bold text-sr-gradient">
+                          R$ {pendingCheckout.total.toFixed(2).replace('.', ',')}
+                        </p>
+                        <p className="opacity-80">
+                          Chave: <strong className="text-purple-300">{PIX_KEY_DISPLAY}</strong>
+                        </p>
+                        <p className="opacity-70">
+                          Ref. QR: <strong>{pixTxCode}</strong>
+                        </p>
+                      </div>
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="font-semibold">Pix Copia e Cola (valor exato):</span>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyPixPayload(pixPayloadString)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-purple-500/20 text-purple-200 hover:bg-purple-500/30 font-semibold cursor-pointer"
+                        >
+                          {copiedPixCode ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                          <span>{copiedPixCode ? 'Copiado' : 'Copiar código'}</span>
+                        </button>
+                      </div>
+                      <div
+                        className={`p-2 rounded-xl border font-mono text-[10px] break-all select-all ${
+                          isDark ? 'bg-[#14121B] border-white/10 text-zinc-400' : 'bg-white border-purple-200 text-gray-600'
+                        }`}
+                      >
+                        {pixPayloadString}
+                      </div>
+                    </div>
+
+                    <label className="flex items-start gap-2 pt-1 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={pixAmountAcknowledged}
+                        onChange={(e) => setPixAmountAcknowledged(e.target.checked)}
+                        className="mt-0.5 accent-purple-500"
+                      />
+                      <span>
+                        Estou ciente e confirmo que o QR Code Pix foi gerado no valor exato de{' '}
+                        <strong>R$ {pendingCheckout.total.toFixed(2).replace('.', ',')}</strong> referente ao pedido selecionado.
+                      </span>
+                    </label>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                      <div>
+                        <label className="block font-semibold mb-1">
+                          Validar valor transferido (R$) *
+                        </label>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          required
+                          value={pixConfirmedAmountInput}
+                          onChange={(e) => setPixConfirmedAmountInput(e.target.value)}
+                          placeholder={pendingCheckout.total.toFixed(2).replace('.', ',')}
+                          className={`w-full px-3 py-2 rounded-xl border text-xs focus:outline-none ${
+                            isDark
+                              ? 'bg-[#14121B] border-white/15 text-zinc-100 placeholder-zinc-500'
+                              : 'bg-white border-purple-200 text-gray-800'
+                          }`}
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block font-semibold mb-1">
+                          ID / Comprovante Pix *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={pixReceiptInput}
+                          onChange={(e) => setPixReceiptInput(e.target.value)}
+                          placeholder="Ex: E1234567820261126..."
+                          className={`w-full px-3 py-2 rounded-xl border text-xs focus:outline-none ${
+                            isDark
+                              ? 'bg-[#14121B] border-white/15 text-zinc-100 placeholder-zinc-500'
+                              : 'bg-white border-purple-200 text-gray-800'
+                          }`}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div
+                    className={`p-3.5 rounded-2xl border space-y-2.5 ${
+                      isDark ? 'bg-[#1C1926] border-white/10 text-zinc-300' : 'bg-purple-50/50 border-purple-100 text-gray-700'
+                    }`}
+                  >
+                    <div>
+                      <label className="block font-semibold text-[11px] mb-1">
+                        Nome impresso no cartão *
+                      </label>
+                      <input
+                        type="text"
+                        required
+                        value={cardHolderInput}
+                        onChange={(e) => setCardHolderInput(e.target.value)}
+                        placeholder="Nome completo"
+                        className={`w-full px-3 py-2 rounded-xl border text-xs focus:outline-none ${
+                          isDark
+                            ? 'bg-[#14121B] border-white/15 text-zinc-100 placeholder-zinc-500'
+                            : 'bg-white border-purple-200 text-gray-800'
+                        }`}
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block font-semibold text-[11px] mb-1">
+                        Número do cartão *
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        required
+                        value={cardNumberInput}
+                        onChange={(e) => setCardNumberInput(e.target.value)}
+                        placeholder="0000 0000 0000 0000"
+                        className={`w-full px-3 py-2 rounded-xl border text-xs focus:outline-none ${
+                          isDark
+                            ? 'bg-[#14121B] border-white/15 text-zinc-100 placeholder-zinc-500'
+                            : 'bg-white border-purple-200 text-gray-800'
+                        }`}
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2">
+                      <div>
+                        <label className="block font-semibold text-[11px] mb-1">
+                          Validade *
+                        </label>
+                        <input
+                          type="text"
+                          required
+                          value={cardExpiryInput}
+                          onChange={(e) => setCardExpiryInput(e.target.value)}
+                          placeholder="MM/AA"
+                          className={`w-full px-3 py-2 rounded-xl border text-xs focus:outline-none ${
+                            isDark
+                              ? 'bg-[#14121B] border-white/15 text-zinc-100 placeholder-zinc-500'
+                              : 'bg-white border-purple-200 text-gray-800'
+                          }`}
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block font-semibold text-[11px] mb-1">
+                          CVV *
+                        </label>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          required
+                          value={cardCvvInput}
+                          onChange={(e) => setCardCvvInput(e.target.value)}
+                          placeholder="123"
+                          className={`w-full px-3 py-2 rounded-xl border text-xs focus:outline-none ${
+                            isDark
+                              ? 'bg-[#14121B] border-white/15 text-zinc-100 placeholder-zinc-500'
+                              : 'bg-white border-purple-200 text-gray-800'
+                          }`}
+                        />
+                      </div>
+
+                      <div>
+                        <label className="block font-semibold text-[11px] mb-1">
+                          Parcelas
+                        </label>
+                        <select
+                          value={installments}
+                          onChange={(e) => setInstallments(Number(e.target.value))}
+                          className={`w-full px-2.5 py-2 rounded-xl border text-xs focus:outline-none ${
+                            isDark ? 'bg-[#14121B] border-white/15 text-zinc-100' : 'bg-white border-purple-200 text-gray-800'
+                          }`}
+                        >
+                          {[1, 2, 3, 4, 6].map((n) => (
+                            <option key={n} value={n}>
+                              {n}x R$ {(pendingCheckout.total / n).toFixed(2).replace('.', ',')}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {paymentError && (
+                <p className="text-xs text-rose-400 font-semibold">{paymentError}</p>
+              )}
+
+              <button
+                type="submit"
+                disabled={processingPayment}
+                className="w-full py-3 px-4 rounded-full bg-sr-gradient text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-lg cursor-pointer disabled:opacity-60"
+              >
+                <CheckCircle2 className="w-4 h-4" />
+                <span>
+                  {processingPayment
+                    ? 'Validando valor e gerando pedido...'
+                    : `Validar pagamento e gerar pedido (${paymentMethod === 'pix' ? 'Pix' : 'Cartão de crédito'})`}
+                </span>
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Lista e Detalhes de Pedidos (Cliente e Admin) */}
+      {user && isOrdersModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            className={`rounded-3xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6 border shadow-2xl ${
+              isDark ? 'bg-[#14121B] border-white/10 text-zinc-100' : 'bg-white border-purple-100 text-gray-800'
+            }`}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="font-bold text-lg flex items-center gap-2">
+                <ClipboardList className="w-5 h-5 text-purple-400" />
+                <span>{isAdmin ? 'Lista e Andamento de Pedidos' : 'Meus Pedidos'}</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setIsOrdersModalOpen(false)}
+                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {orders.length === 0 ? (
+              <p className="text-xs text-center py-8 opacity-75">
+                {isAdmin
+                  ? 'Nenhum pedido pago registrado ainda.'
+                  : 'Você ainda não possui pedidos. Selecione os detalhes no produto e finalize o pagamento pelo site.'}
+              </p>
+            ) : (
+              <div className="space-y-3">
+                {orders.map((ord) => {
+                  const currentStatusDraft = orderStatusDrafts[ord.id] ?? ord.status;
+                  const currentNoteDraft = orderNoteDrafts[ord.id] ?? ord.adminNote;
+                  const isExpanded = Boolean(expandedOrderIds[ord.id]);
+                  const dateLabel = ord.createdAtMs
+                    ? new Date(ord.createdAtMs).toLocaleString('pt-BR', {
+                        day: '2-digit',
+                        month: '2-digit',
+                        year: 'numeric',
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })
+                    : '';
+
+                  return (
+                    <div
+                      key={ord.id}
+                      className={`p-4 rounded-2xl border space-y-2.5 ${
+                        isDark ? 'bg-[#1C1926] border-white/10' : 'bg-purple-50/40 border-purple-100'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="text-xs font-bold text-sr-gradient">
+                            #{ord.orderNumber}
+                          </span>
+                          {dateLabel && (
+                            <span className="text-[11px] opacity-65 ml-2">{dateLabel}</span>
+                          )}
+                          <span className="ml-2 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                            {ord.paymentStatus || 'Pago'}
+                          </span>
+                          {ord.paymentMethod && (
+                            <span className="text-[11px] opacity-75 ml-2">
+                              •{' '}
+                              {ord.paymentMethod === 'pix'
+                                ? 'Pix'
+                                : `Cartão de crédito (${ord.installments || 1}x)`}
+                            </span>
+                          )}
+                          {ord.paymentReference && (
+                            <span className="text-[10px] opacity-65 ml-2">
+                              ({ord.paymentReference})
+                            </span>
+                          )}
+                          <p className="text-[11px] opacity-85 mt-0.5">
+                            Cliente: <strong>{ord.customerName}</strong>
+                            {ord.customerPhone ? ` • ${ord.customerPhone}` : ''}
+                            {isAdmin && ord.customerUsername ? ` • @${ord.customerUsername}` : ''}
+                          </p>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <span
+                            className={`px-2.5 py-1 rounded-full text-[11px] font-bold border ${getStatusBadgeStyle(
+                              ord.status
+                            )}`}
+                          >
+                            {ord.status}
+                          </span>
+
+                          <button
+                            type="button"
+                            onClick={() => toggleOrderDetails(ord.id)}
+                            className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold flex items-center gap-1 cursor-pointer ${
+                              isDark
+                                ? 'border-white/15 bg-[#14121B] text-purple-200 hover:bg-white/10'
+                                : 'border-purple-200 bg-white text-purple-900 hover:bg-purple-50'
+                            }`}
+                          >
+                            <span>{isExpanded ? 'Ocultar detalhes' : 'Detalhes'}</span>
+                            {isExpanded ? (
+                              <ChevronUp className="w-3.5 h-3.5" />
+                            ) : (
+                              <ChevronDown className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5 text-xs border-t border-purple-500/10 pt-2">
+                        {ord.items.map((item, idx) => (
+                          <div
+                            key={idx}
+                            className={`p-2.5 rounded-xl border space-y-1 ${
+                              isDark ? 'bg-[#14121B] border-white/10' : 'bg-white border-purple-100'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <span className="font-semibold">
+                                {item.quantity}x {item.productName}
+                              </span>
+                              <span className="font-bold text-sr-gradient shrink-0">
+                                R$ {(item.unitPrice * item.quantity).toFixed(2).replace('.', ',')}
+                              </span>
+                            </div>
+                            <p className="text-[11px] opacity-80">
+                              Opção: {item.option}
+                              {item.eventDate ? ` • Data do evento: ${formatDateBR(item.eventDate)}` : ''}
+                            </p>
+                            {item.customDetails && (
+                              <p className="text-[11px] opacity-85">
+                                Tema, Nome e Idade: {item.customDetails}
+                              </p>
+                            )}
+                            {isExpanded && (
+                              <p className="text-[10px] opacity-65 pt-0.5">
+                                ID do produto: {item.productId} • Valor unitário: R${' '}
+                                {item.unitPrice.toFixed(2).replace('.', ',')}
+                              </p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="flex items-center justify-between text-xs font-bold pt-1">
+                        <span>Total</span>
+                        <span className="text-sm text-sr-gradient">
+                          R$ {ord.total.toFixed(2).replace('.', ',')}
+                        </span>
+                      </div>
+
+                      {ord.adminNote && !isAdmin && (
+                        <div
+                          className={`p-2.5 rounded-xl text-xs border ${
+                            isDark
+                              ? 'bg-[#14121B] border-white/10 text-zinc-300'
+                              : 'bg-white border-purple-100 text-gray-700'
+                          }`}
+                        >
+                          <span className="font-semibold">Andamento da loja:</span> {ord.adminNote}
+                        </div>
+                      )}
+
+                      {isAdmin && (
+                        <div className="pt-2 border-t border-white/10 space-y-2 text-xs">
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <select
+                              value={currentStatusDraft}
+                              onChange={(e) =>
+                                setOrderStatusDrafts((prev) => ({
+                                  ...prev,
+                                  [ord.id]: e.target.value as OrderStatus,
+                                }))
+                              }
+                              className={`px-3 py-2 rounded-xl border text-xs font-semibold focus:outline-none ${
+                                isDark
+                                  ? 'bg-[#14121B] border-white/15 text-zinc-100'
+                                  : 'bg-white border-purple-200 text-gray-800'
+                              }`}
+                            >
+                              {ORDER_STATUS_OPTIONS.map((st) => (
+                                <option key={st} value={st}>
+                                  {st}
+                                </option>
+                              ))}
+                            </select>
+
+                            <input
+                              type="text"
+                              value={currentNoteDraft}
+                              onChange={(e) =>
+                                setOrderNoteDrafts((prev) => ({
+                                  ...prev,
+                                  [ord.id]: e.target.value,
+                                }))
+                              }
+                              placeholder="Observação do andamento (ex: Falta confirmar tema ou idade...)"
+                              className={`flex-1 px-3 py-2 rounded-xl border text-xs focus:outline-none ${
+                                isDark
+                                  ? 'bg-[#14121B] border-white/15 text-zinc-100'
+                                  : 'bg-white border-purple-200 text-gray-800'
+                              }`}
+                            />
+
+                            <button
+                              type="button"
+                              disabled={savingOrderId === ord.id}
+                              onClick={() => handleSaveOrderProgress(ord.id)}
+                              className="px-4 py-2 rounded-xl bg-sr-gradient text-white font-semibold text-xs shrink-0 cursor-pointer disabled:opacity-60"
+                            >
+                              {savingOrderId === ord.id ? 'Salvando...' : 'Atualizar'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Modal de Gerenciamento de Perfis e Administradores (Apenas Admin) */}
+      {isAdmin && isUsersModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            className={`rounded-3xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6 border shadow-2xl ${
+              isDark ? 'bg-[#14121B] border-white/10 text-zinc-100' : 'bg-white border-purple-100 text-gray-800'
+            }`}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="font-bold text-lg flex items-center gap-2">
+                <Users className="w-5 h-5 text-purple-400" />
+                <span>Perfis e Permissões de Administrador</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditingManagedUser(null);
+                  setIsUsersModalOpen(false);
+                }}
+                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {editingManagedUser ? (
+              <form onSubmit={handleSaveManagedProfile} className="space-y-3 text-xs">
+                <div className="flex items-center justify-between pb-2 border-b border-purple-500/15">
+                  <p className="font-semibold text-sm">
+                    Editando perfil de {editingManagedUser.firstName || editingManagedUser.username || editingManagedUser.email}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setEditingManagedUser(null)}
+                    className="text-purple-400 hover:underline cursor-pointer"
+                  >
+                    Voltar para a lista
+                  </button>
+                </div>
+
+                <div>
+                  <label className="block font-semibold mb-1">Nome de usuário *</label>
+                  <input
+                    type="text"
+                    required
+                    value={editingManagedUser.username || ''}
+                    onChange={(e) =>
+                      setEditingManagedUser((prev) =>
+                        prev ? { ...prev, username: e.target.value } : null
+                      )
+                    }
+                    className={`w-full px-3.5 py-2.5 rounded-2xl border focus:outline-none ${
+                      isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100' : 'border-purple-100 bg-purple-50/40'
+                    }`}
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-semibold mb-1">Nome (opcional)</label>
+                    <input
+                      type="text"
+                      value={editingManagedUser.firstName}
+                      onChange={(e) =>
+                        setEditingManagedUser((prev) =>
+                          prev ? { ...prev, firstName: e.target.value } : null
+                        )
+                      }
+                      className={`w-full px-3.5 py-2.5 rounded-2xl border focus:outline-none ${
+                        isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100' : 'border-purple-100 bg-purple-50/40'
+                      }`}
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold mb-1">Sobrenome (opcional)</label>
+                    <input
+                      type="text"
+                      value={editingManagedUser.lastName}
+                      onChange={(e) =>
+                        setEditingManagedUser((prev) =>
+                          prev ? { ...prev, lastName: e.target.value } : null
+                        )
+                      }
+                      className={`w-full px-3.5 py-2.5 rounded-2xl border focus:outline-none ${
+                        isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100' : 'border-purple-100 bg-purple-50/40'
+                      }`}
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block font-semibold mb-1">Telefone / WhatsApp</label>
+                    <input
+                      type="tel"
+                      value={editingManagedUser.phone}
+                      onChange={(e) =>
+                        setEditingManagedUser((prev) =>
+                          prev ? { ...prev, phone: e.target.value } : null
+                        )
+                      }
+                      className={`w-full px-3.5 py-2.5 rounded-2xl border focus:outline-none ${
+                        isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100' : 'border-purple-100 bg-purple-50/40'
+                      }`}
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-semibold mb-1">E-mail</label>
+                    <input
+                      type="email"
+                      required
+                      value={editingManagedUser.email}
+                      onChange={(e) =>
+                        setEditingManagedUser((prev) =>
+                          prev ? { ...prev, email: e.target.value } : null
+                        )
+                      }
+                      className={`w-full px-3.5 py-2.5 rounded-2xl border focus:outline-none ${
+                        isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100' : 'border-purple-100 bg-purple-50/40'
+                      }`}
+                    />
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => setEditingManagedUser(null)}
+                    className={`px-4 py-2.5 rounded-full border font-semibold cursor-pointer ${
+                      isDark ? 'border-white/15 text-zinc-300 hover:bg-white/10' : 'border-purple-200 text-purple-900 hover:bg-purple-50'
+                    }`}
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={busyUserId === editingManagedUser.uid}
+                    className="px-5 py-2.5 rounded-full bg-sr-gradient text-white font-semibold cursor-pointer disabled:opacity-60"
+                  >
+                    {busyUserId === editingManagedUser.uid ? 'Salvando...' : 'Salvar Perfil'}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="space-y-3">
+                <div className="relative">
+                  <Search className="w-4 h-4 absolute left-3.5 top-1/2 -translate-y-1/2 text-purple-400" />
+                  <input
+                    type="text"
+                    value={userSearch}
+                    onChange={(e) => setUserSearch(e.target.value)}
+                    placeholder="Buscar usuário por nome, @usuário, e-mail ou telefone..."
+                    className={`w-full pl-10 pr-4 py-2 rounded-2xl border text-xs focus:outline-none ${
+                      isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100' : 'border-purple-100 bg-purple-50/40'
+                    }`}
+                  />
+                </div>
+
+                {loadingUsers ? (
+                  <p className="text-xs text-center py-8 opacity-75">Carregando perfis...</p>
+                ) : filteredManagedUsers.length === 0 ? (
+                  <p className="text-xs text-center py-8 opacity-75">Nenhum perfil encontrado.</p>
+                ) : (
+                  <div className="space-y-2.5">
+                    {filteredManagedUsers.map((target) => {
+                      const fullName = [target.firstName, target.lastName].filter(Boolean).join(' ').trim();
+                      const isBusy = busyUserId === target.uid;
+                      return (
+                        <div
+                          key={target.uid}
+                          className={`p-3.5 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                            isDark ? 'bg-[#1C1926] border-white/10' : 'bg-purple-50/40 border-purple-100'
+                          }`}
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div
+                              className={`w-10 h-10 rounded-full overflow-hidden border flex items-center justify-center shrink-0 ${
+                                isDark ? 'bg-[#14121B] border-white/10' : 'bg-white border-purple-200'
+                              }`}
+                            >
+                              {target.photoURL ? (
+                                <img
+                                  src={target.photoURL}
+                                  alt={fullName || target.username || target.email}
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <User className="w-4 h-4 text-purple-400" />
+                              )}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="text-xs font-bold truncate">
+                                  {fullName || (target.username ? `@${target.username}` : 'Sem nome')}
+                                </span>
+                                {target.username && fullName && (
+                                  <span className="text-[11px] text-purple-400 font-medium">
+                                    @{target.username}
+                                  </span>
+                                )}
+                                <span
+                                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                                    target.isAdminUser
+                                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                                      : 'bg-purple-500/15 text-purple-300 border border-purple-500/20'
+                                  }`}
+                                >
+                                  {target.isAdminUser ? 'Admin' : 'Usuário'}
+                                </span>
+                              </div>
+                              <p className="text-[11px] opacity-75 truncate">{target.email}</p>
+                              {target.phone && (
+                                <p className="text-[11px] opacity-65">{target.phone}</p>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => setEditingManagedUser({ ...target })}
+                              className={`px-3 py-1.5 rounded-full border text-xs font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-50 ${
+                                isDark
+                                  ? 'border-white/15 hover:bg-white/10 text-zinc-200'
+                                  : 'border-purple-200 hover:bg-purple-100 text-purple-900'
+                              }`}
+                            >
+                              <Pencil className="w-3.5 h-3.5" />
+                              <span>Editar</span>
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={isBusy || (target.uid === user?.uid && target.isAdminUser)}
+                              onClick={() => handleToggleAdminRole(target)}
+                              className={`px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer disabled:opacity-50 ${
+                                target.isAdminUser
+                                  ? 'border border-rose-500/40 text-rose-400 hover:bg-rose-500/15'
+                                  : 'bg-sr-gradient text-white hover:opacity-95'
+                              }`}
+                            >
+                              {isBusy
+                                ? 'Aguarde...'
+                                : target.isAdminUser
+                                ? 'Tirar Admin'
+                                : 'Tornar Admin'}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Modal de Visualizar e Editar Perfil (Cliente e Admin) */}
       {user && isProfileModalOpen && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
@@ -1488,7 +3460,7 @@ export function App() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold mb-1">Nome de usuário</label>
+                <label className="block text-xs font-semibold mb-1">Nome de usuário *</label>
                 <input
                   type="text"
                   required
@@ -1505,13 +3477,12 @@ export function App() {
 
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold mb-1">Nome</label>
+                  <label className="block text-xs font-semibold mb-1">Nome (opcional)</label>
                   <input
                     type="text"
-                    required
                     value={profileFirstName}
                     onChange={(e) => setProfileFirstName(e.target.value)}
-                    placeholder="Seu nome"
+                    placeholder="Opcional"
                     className={`w-full px-3.5 py-2.5 rounded-2xl border text-xs focus:outline-none focus:ring-2 ${
                       isDark
                         ? 'border-white/10 bg-[#1C1926] text-zinc-100 focus:ring-purple-500/40'
@@ -1521,13 +3492,12 @@ export function App() {
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold mb-1">Sobrenome</label>
+                  <label className="block text-xs font-semibold mb-1">Sobrenome (opcional)</label>
                   <input
                     type="text"
-                    required
                     value={profileLastName}
                     onChange={(e) => setProfileLastName(e.target.value)}
-                    placeholder="Seu sobrenome"
+                    placeholder="Opcional"
                     className={`w-full px-3.5 py-2.5 rounded-2xl border text-xs focus:outline-none focus:ring-2 ${
                       isDark
                         ? 'border-white/10 bg-[#1C1926] text-zinc-100 focus:ring-purple-500/40'
@@ -1541,7 +3511,6 @@ export function App() {
                 <label className="block text-xs font-semibold mb-1">Telefone / WhatsApp</label>
                 <input
                   type="tel"
-                  required
                   value={profilePhone}
                   onChange={(e) => setProfilePhone(e.target.value)}
                   placeholder="(83) 9 9999-9999"
@@ -1554,7 +3523,7 @@ export function App() {
               </div>
 
               <div>
-                <label className="block text-xs font-semibold mb-1">E-mail</label>
+                <label className="block text-xs font-semibold mb-1">E-mail *</label>
                 <input
                   type="email"
                   required
@@ -1669,7 +3638,7 @@ export function App() {
                   </div>
 
                   <div>
-                    <label className="block text-xs font-semibold mb-1">Nome de usuário (para login rápido)</label>
+                    <label className="block text-xs font-semibold mb-1">Nome de usuário *</label>
                     <input
                       type="text"
                       required
@@ -1686,13 +3655,12 @@ export function App() {
 
                   <div className="grid grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-xs font-semibold mb-1">Nome</label>
+                      <label className="block text-xs font-semibold mb-1">Nome (opcional)</label>
                       <input
                         type="text"
-                        required
                         value={firstNameInput}
                         onChange={(e) => setFirstNameInput(e.target.value)}
-                        placeholder="Seu nome"
+                        placeholder="Opcional"
                         className={`w-full px-3.5 py-2.5 rounded-2xl border text-xs focus:outline-none focus:ring-2 ${
                           isDark
                             ? 'border-white/10 bg-[#1C1926] text-zinc-100 focus:ring-purple-500/40'
@@ -1702,13 +3670,12 @@ export function App() {
                     </div>
 
                     <div>
-                      <label className="block text-xs font-semibold mb-1">Sobrenome</label>
+                      <label className="block text-xs font-semibold mb-1">Sobrenome (opcional)</label>
                       <input
                         type="text"
-                        required
                         value={lastNameInput}
                         onChange={(e) => setLastNameInput(e.target.value)}
-                        placeholder="Seu sobrenome"
+                        placeholder="Opcional"
                         className={`w-full px-3.5 py-2.5 rounded-2xl border text-xs focus:outline-none focus:ring-2 ${
                           isDark
                             ? 'border-white/10 bg-[#1C1926] text-zinc-100 focus:ring-purple-500/40'
@@ -1722,7 +3689,6 @@ export function App() {
                     <label className="block text-xs font-semibold mb-1">Telefone / WhatsApp</label>
                     <input
                       type="tel"
-                      required
                       value={phoneInput}
                       onChange={(e) => setPhoneInput(e.target.value)}
                       placeholder="(83) 9 9999-9999"
@@ -1735,7 +3701,7 @@ export function App() {
                   </div>
 
                   <div>
-                    <label className="block text-xs font-semibold mb-1">E-mail</label>
+                    <label className="block text-xs font-semibold mb-1">E-mail *</label>
                     <input
                       type="email"
                       required
@@ -1753,7 +3719,7 @@ export function App() {
               )}
 
               <div>
-                <label className="block text-xs font-semibold mb-1">Senha</label>
+                <label className="block text-xs font-semibold mb-1">Senha *</label>
                 <div className="relative">
                   <input
                     type={showPassword ? 'text' : 'password'}
@@ -2097,7 +4063,7 @@ export function App() {
         </div>
       )}
 
-      {/* Modal de Detalhes e Compra com Galeria Clicável */}
+      {/* Modal de Detalhes do Produto, Data do Evento, Personalização e Avaliações */}
       {selectedProduct && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
           <div
@@ -2173,9 +4139,15 @@ export function App() {
 
                 <div className="p-6 flex flex-col justify-between">
                   <div>
-                    <span className={`text-xs font-semibold uppercase tracking-wider ${isDark ? 'text-purple-400' : 'text-purple-500'}`}>
-                      SR Produções e Eventos
-                    </span>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className={`text-xs font-semibold uppercase tracking-wider ${isDark ? 'text-purple-400' : 'text-purple-500'}`}>
+                        SR Produções e Eventos
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold text-amber-400">
+                        <Star className="w-3.5 h-3.5 fill-amber-400" />
+                        {averageReviewRating} ({productReviews.length})
+                      </span>
+                    </div>
                     <h2 className={`text-xl font-bold mt-1 mb-2 ${isDark ? 'text-white' : 'text-gray-800'}`}>
                       {selectedProduct.name}
                     </h2>
@@ -2186,14 +4158,15 @@ export function App() {
                       {selectedProduct.description}
                     </p>
 
-                    <div className="mb-4">
+                    <div className="mb-3">
                       <label className={`block text-xs font-semibold mb-1.5 ${isDark ? 'text-zinc-300' : 'text-gray-700'}`}>
                         Escolha a opção:
                       </label>
-                      <div className="flex flex-wrap gap-2">
+                      <div className="flex flex-wrap gap-1.5">
                         {selectedProduct.options.map((opt) => (
                           <button
                             key={opt}
+                            type="button"
                             onClick={() => setSelectedOption(opt)}
                             className={`px-3 py-1.5 rounded-full text-xs font-medium border transition-all cursor-pointer ${
                               selectedOption === opt
@@ -2212,34 +4185,34 @@ export function App() {
                     </div>
 
                     <div className="mb-3">
-                      <label className={`flex items-center gap-1.5 text-xs font-semibold mb-1 ${isDark ? 'text-zinc-300' : 'text-gray-700'}`}>
-                        <Calendar className="w-3.5 h-3.5 text-purple-400" /> Data do Evento:
+                      <label className={`flex items-center gap-1 text-xs font-semibold mb-1 ${isDark ? 'text-zinc-300' : 'text-gray-700'}`}>
+                        <Calendar className="w-3.5 h-3.5 text-purple-400" /> Data do evento:
                       </label>
                       <input
                         type="date"
                         value={eventDate}
                         onChange={(e) => setEventDate(e.target.value)}
-                        className={`w-full px-3.5 py-2 rounded-2xl border text-xs focus:outline-none focus:ring-2 ${
+                        className={`w-full px-3.5 py-2 rounded-2xl border text-xs focus:outline-none ${
                           isDark
-                            ? 'border-white/10 bg-[#1C1926] text-zinc-100 focus:ring-purple-500/40 scheme-dark'
-                            : 'border-purple-100 bg-purple-50/40 text-gray-800 focus:ring-purple-300'
+                            ? 'border-white/10 bg-[#1C1926] text-zinc-100 scheme-dark'
+                            : 'border-purple-100 bg-purple-50/40 text-gray-800'
                         }`}
                       />
                     </div>
 
-                    <div className="mb-5">
+                    <div className="mb-4">
                       <label className={`block text-xs font-semibold mb-1 ${isDark ? 'text-zinc-300' : 'text-gray-700'}`}>
                         Tema, Nome e Idade para personalizar:
                       </label>
-                      <input
-                        type="text"
-                        placeholder="Ex: Tema Jardim Encantado, Maria Clara, 5 anos"
+                      <textarea
+                        rows={3}
                         value={customDetails}
                         onChange={(e) => setCustomDetails(e.target.value)}
-                        className={`w-full px-3.5 py-2 rounded-2xl border text-xs focus:outline-none focus:ring-2 ${
+                        placeholder="Ex: Tema Jardim Encantado, Nome: Sofia, Idade: 3 anos..."
+                        className={`w-full px-3.5 py-2 rounded-2xl border text-xs focus:outline-none ${
                           isDark
-                            ? 'border-white/10 bg-[#1C1926] text-zinc-100 placeholder-zinc-500 focus:ring-purple-500/40'
-                            : 'border-purple-100 bg-purple-50/40 text-gray-800 focus:ring-purple-300'
+                            ? 'border-white/10 bg-[#1C1926] text-zinc-100 placeholder-zinc-500'
+                            : 'border-purple-100 bg-purple-50/40 text-gray-800 placeholder-gray-400'
                         }`}
                       />
                     </div>
@@ -2261,19 +4234,419 @@ export function App() {
 
                     <button
                       type="button"
-                      onClick={handleWhatsAppOrder}
+                      onClick={handleBuyNowFromModal}
                       className={`w-full py-3 px-4 rounded-full bg-sr-gradient text-white font-semibold text-sm flex items-center justify-center gap-2 hover:opacity-95 transition-opacity cursor-pointer ${
                         isDark ? 'shadow-lg shadow-purple-950/60' : 'shadow-lg shadow-purple-200'
                       }`}
                     >
-                      <MessageCircle className="w-4 h-4" />
-                      Encomendar este item agora
+                      <Zap className="w-4 h-4" />
+                      Comprar agora
                     </button>
-                    <p className={`text-[11px] text-center ${isDark ? 'text-zinc-500' : 'text-gray-400'}`}>
-                      Pagamento facilitado via Pix ou Cartão após confirmar a data
-                    </p>
                   </div>
                 </div>
+              </div>
+
+              {/* Seção de Avaliações, Comentários, Mídia e Resposta do Admin */}
+              <div
+                className={`p-6 border-t space-y-4 ${
+                  isDark ? 'border-white/10 bg-[#110F18]' : 'border-purple-100 bg-purple-50/30'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-bold flex items-center gap-1.5">
+                    <Star className="w-4 h-4 text-amber-400 fill-amber-400" />
+                    <span>Avaliações e Comentários ({productReviews.length})</span>
+                  </h3>
+                  <span className="text-xs font-semibold text-amber-400">
+                    Média {averageReviewRating} / 5.0
+                  </span>
+                </div>
+
+                {user ? (
+                  !userExistingReview || editingReviewId ? (
+                    <form onSubmit={handleSaveReview} className="space-y-2.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1">
+                          <span className="opacity-80 mr-1.5 font-medium">Sua nota:</span>
+                          {[1, 2, 3, 4, 5].map((starVal) => (
+                            <button
+                              key={starVal}
+                              type="button"
+                              onClick={() => setReviewRating(starVal)}
+                              aria-label={`Avaliar com ${starVal} estrela${starVal > 1 ? 's' : ''}`}
+                              className="p-0.5 cursor-pointer"
+                            >
+                              <Star
+                                className={`w-5 h-5 ${
+                                  starVal <= reviewRating
+                                    ? 'text-amber-400 fill-amber-400'
+                                    : isDark
+                                    ? 'text-zinc-600'
+                                    : 'text-gray-300'
+                                }`}
+                              />
+                            </button>
+                          ))}
+                        </div>
+
+                        {editingReviewId && (
+                          <button
+                            type="button"
+                            onClick={cancelEditingOwnReview}
+                            className="text-purple-400 hover:underline cursor-pointer"
+                          >
+                            Cancelar edição
+                          </button>
+                        )}
+                      </div>
+
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          value={reviewComment}
+                          onChange={(e) => setReviewComment(e.target.value)}
+                          placeholder={
+                            editingReviewId
+                              ? 'Edite seu comentário...'
+                              : 'Escreva seu único comentário neste produto...'
+                          }
+                          className={`flex-1 px-3.5 py-2.5 rounded-2xl border text-xs focus:outline-none ${
+                            isDark
+                              ? 'bg-[#1C1926] border-white/10 text-zinc-100 placeholder-zinc-500'
+                              : 'bg-white border-purple-200 text-gray-800 placeholder-gray-400'
+                          }`}
+                        />
+                        <button
+                          type="submit"
+                          disabled={submittingReview}
+                          className="px-4 py-2.5 rounded-2xl bg-sr-gradient text-white font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-60"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          <span>
+                            {submittingReview
+                              ? 'Salvando...'
+                              : editingReviewId
+                              ? 'Salvar edição'
+                              : 'Comentar'}
+                          </span>
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                        <input
+                          ref={reviewGalleryInputRef}
+                          type="file"
+                          accept="image/*"
+                          multiple
+                          onChange={handleReviewGallerySelected}
+                          className="hidden"
+                        />
+                        <input
+                          ref={reviewVideoInputRef}
+                          type="file"
+                          accept="video/*"
+                          onChange={handleReviewVideoSelected}
+                          className="hidden"
+                        />
+                        <input
+                          ref={reviewMobileCameraInputRef}
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          onChange={handleReviewGallerySelected}
+                          className="hidden"
+                        />
+
+                        <button
+                          type="button"
+                          onClick={() => reviewGalleryInputRef.current?.click()}
+                          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[11px] font-semibold cursor-pointer ${
+                            isDark
+                              ? 'border-purple-400/35 bg-purple-500/15 text-purple-200 hover:bg-purple-500/25'
+                              : 'border-purple-200 bg-white text-purple-900 hover:bg-purple-50'
+                          }`}
+                        >
+                          <ImagePlus className="w-3.5 h-3.5" />
+                          <span>+ Galeria</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={handleOpenReviewCamera}
+                          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[11px] font-semibold cursor-pointer ${
+                            isDark
+                              ? 'border-pink-400/35 bg-pink-500/15 text-pink-200 hover:bg-pink-500/25'
+                              : 'border-pink-200 bg-white text-pink-900 hover:bg-purple-50'
+                          }`}
+                        >
+                          <Camera className="w-3.5 h-3.5" />
+                          <span>+ Câmera</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => reviewVideoInputRef.current?.click()}
+                          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[11px] font-semibold cursor-pointer ${
+                            isDark
+                              ? 'border-indigo-400/35 bg-indigo-500/15 text-indigo-200 hover:bg-indigo-500/25'
+                              : 'border-indigo-200 bg-white text-indigo-900 hover:bg-purple-50'
+                          }`}
+                        >
+                          <Video className="w-3.5 h-3.5" />
+                          <span>+ Vídeo</span>
+                        </button>
+                      </div>
+
+                      {isReviewCameraOpen && (
+                        <div className="p-3 rounded-2xl border border-purple-500/30 bg-black/50 space-y-2">
+                          <video
+                            ref={reviewVideoRef}
+                            playsInline
+                            muted
+                            className="w-full max-h-52 rounded-xl object-cover bg-black"
+                          />
+                          <div className="flex items-center justify-end gap-2">
+                            <button
+                              type="button"
+                              onClick={stopReviewCameraStream}
+                              className="px-3 py-1.5 rounded-full text-[11px] font-semibold border border-white/15 text-zinc-300 hover:bg-white/10 cursor-pointer"
+                            >
+                              Cancelar
+                            </button>
+                            <button
+                              type="button"
+                              onClick={handleCaptureReviewPhoto}
+                              className="flex items-center gap-1 px-3.5 py-1.5 rounded-full text-[11px] font-semibold bg-sr-gradient text-white cursor-pointer"
+                            >
+                              <Camera className="w-3.5 h-3.5" />
+                              <span>Tirar Foto</span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {reviewMedia.length > 0 && (
+                        <div className="flex flex-wrap gap-2 pt-1">
+                          {reviewMedia.map((m, idx) => (
+                            <div
+                              key={idx}
+                              className="relative w-16 h-16 rounded-xl overflow-hidden border border-purple-500/30 bg-black"
+                            >
+                              {m.type === 'video' ? (
+                                <video
+                                  src={m.url}
+                                  muted
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <img
+                                  src={m.url}
+                                  alt={`Anexo ${idx + 1}`}
+                                  onClick={() => openLightbox(reviewPhotoUrls, 0, 'Anexo do Comentário')}
+                                  className="w-full h-full object-cover cursor-zoom-in"
+                                />
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveReviewMedia(idx)}
+                                className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-rose-600 text-white flex items-center justify-center cursor-pointer"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </form>
+                  ) : (
+                    <div
+                      className={`p-3 rounded-2xl border flex items-center justify-between gap-2 text-xs ${
+                        isDark
+                          ? 'bg-[#1C1926] border-white/10 text-zinc-300'
+                          : 'bg-white border-purple-100 text-gray-700'
+                      }`}
+                    >
+                      <span>Você já enviou seu comentário neste produto (1 por usuário).</span>
+                      <button
+                        type="button"
+                        onClick={() => startEditingOwnReview(userExistingReview)}
+                        className="px-3 py-1.5 rounded-full bg-sr-gradient text-white font-semibold shrink-0 cursor-pointer"
+                      >
+                        Editar comentário
+                      </button>
+                    </div>
+                  )
+                ) : (
+                  <div
+                    className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 text-xs ${
+                      isDark
+                        ? 'bg-[#1C1926] border-white/10 text-zinc-300'
+                        : 'bg-white border-purple-100 text-gray-700'
+                    }`}
+                  >
+                    <span>Apenas usuários com conta podem avaliar e comentar.</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedProduct(null);
+                        resetAuthFields();
+                        setIsAuthModalOpen(true);
+                      }}
+                      className="px-3.5 py-1.5 rounded-full bg-sr-gradient text-white font-semibold shrink-0 cursor-pointer"
+                    >
+                      Entrar / Criar conta
+                    </button>
+                  </div>
+                )}
+
+                {productReviews.length === 0 ? (
+                  <p className="text-xs opacity-65 py-2">
+                    Ainda não há comentários para este produto.
+                  </p>
+                ) : (
+                  <div className="space-y-2.5 max-h-64 overflow-y-auto pr-1">
+                    {productReviews.map((rev) => {
+                      const isAuthor = Boolean(user && rev.userId === user.uid);
+                      const revPhotos = (rev.media || []).filter((m) => m.type === 'image').map((m) => m.url);
+
+                      return (
+                        <div
+                          key={rev.id}
+                          className={`p-3 rounded-2xl border text-xs space-y-2 ${
+                            isDark
+                              ? 'bg-[#1C1926] border-white/10'
+                              : 'bg-white border-purple-100'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2">
+                              <span className="font-bold">{rev.authorLabel}</span>
+                              {rev.updatedAtMs && rev.updatedAtMs > rev.createdAtMs ? (
+                                <span className="text-[10px] opacity-55">(editado)</span>
+                              ) : null}
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <span className="flex items-center gap-0.5 text-amber-400">
+                                {Array.from({ length: 5 }).map((_, i) => (
+                                  <Star
+                                    key={i}
+                                    className={`w-3 h-3 ${
+                                      i < rev.rating ? 'fill-amber-400 text-amber-400' : 'text-zinc-600'
+                                    }`}
+                                  />
+                                ))}
+                              </span>
+
+                              {isAuthor && editingReviewId !== rev.id && (
+                                <button
+                                  type="button"
+                                  onClick={() => startEditingOwnReview(rev)}
+                                  className="text-[11px] text-purple-400 hover:underline flex items-center gap-0.5 cursor-pointer"
+                                >
+                                  <Pencil className="w-3 h-3" />
+                                  <span>Editar</span>
+                                </button>
+                              )}
+
+                              {isAdmin && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setReplyingReviewId((prev) => (prev === rev.id ? null : rev.id));
+                                    setReplyDrafts((prev) => ({
+                                      ...prev,
+                                      [rev.id]: prev[rev.id] ?? rev.adminReply ?? '',
+                                    }));
+                                  }}
+                                  className="text-[11px] text-purple-400 hover:underline cursor-pointer"
+                                >
+                                  {rev.adminReply ? 'Editar resposta' : 'Responder'}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {rev.comment && (
+                            <p className="opacity-85 leading-relaxed">{rev.comment}</p>
+                          )}
+
+                          {rev.media && rev.media.length > 0 && (
+                            <div className="flex flex-wrap gap-2 pt-0.5">
+                              {rev.media.map((m, idx) =>
+                                m.type === 'video' ? (
+                                  <video
+                                    key={idx}
+                                    src={m.url}
+                                    controls
+                                    className="max-h-40 rounded-xl border border-white/10 bg-black"
+                                  />
+                                ) : (
+                                  <img
+                                    key={idx}
+                                    src={m.url}
+                                    alt={`Mídia de ${rev.authorLabel}`}
+                                    onClick={() =>
+                                      openLightbox(
+                                        revPhotos.length > 0 ? revPhotos : [m.url],
+                                        0,
+                                        `Mídia de ${rev.authorLabel}`
+                                      )
+                                    }
+                                    className="w-20 h-20 rounded-xl object-cover border border-white/10 cursor-zoom-in"
+                                  />
+                                )
+                              )}
+                            </div>
+                          )}
+
+                          {rev.adminReply && (
+                            <div
+                              className={`p-2.5 rounded-xl border flex items-start gap-2 text-[11px] ${
+                                isDark
+                                  ? 'bg-purple-500/10 border-purple-400/25 text-purple-100'
+                                  : 'bg-purple-50 border-purple-200 text-purple-950'
+                              }`}
+                            >
+                              <CornerDownRight className="w-3.5 h-3.5 text-purple-400 shrink-0 mt-0.5" />
+                              <div>
+                                <span className="font-bold text-purple-400">
+                                  Resposta do Administrador:{' '}
+                                </span>
+                                <span>{rev.adminReply}</span>
+                              </div>
+                            </div>
+                          )}
+
+                          {isAdmin && replyingReviewId === rev.id && (
+                            <div className="flex gap-2 pt-1">
+                              <input
+                                type="text"
+                                value={replyDrafts[rev.id] ?? ''}
+                                onChange={(e) =>
+                                  setReplyDrafts((prev) => ({ ...prev, [rev.id]: e.target.value }))
+                                }
+                                placeholder="Escreva a resposta do administrador..."
+                                className={`flex-1 px-3 py-1.5 rounded-xl border text-[11px] focus:outline-none ${
+                                  isDark
+                                    ? 'bg-[#14121B] border-white/15 text-zinc-100'
+                                    : 'bg-purple-50/40 border-purple-200 text-gray-800'
+                                }`}
+                              />
+                              <button
+                                type="button"
+                                disabled={savingReplyId === rev.id}
+                                onClick={() => handleSaveAdminReply(rev.id)}
+                                className="px-3 py-1.5 rounded-xl bg-sr-gradient text-white text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+                              >
+                                {savingReplyId === rev.id ? 'Salvando...' : 'Salvar'}
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -2466,10 +4839,17 @@ export function App() {
                     />
                     <div className="flex-1 min-w-0">
                       <p className="text-xs font-semibold line-clamp-1">{item.product.name}</p>
-                      <p className={`text-[11px] ${isDark ? 'text-purple-300/80' : 'text-purple-600'}`}>{item.option}</p>
+                      <p className={`text-[11px] ${isDark ? 'text-zinc-400' : 'text-gray-500'}`}>
+                        Opção: {item.option}
+                      </p>
+                      {item.eventDate && (
+                        <p className={`text-[11px] ${isDark ? 'text-purple-300' : 'text-purple-600'}`}>
+                          Data do evento: {formatDateBR(item.eventDate)}
+                        </p>
+                      )}
                       {item.customDetails && (
-                        <p className={`text-[11px] truncate ${isDark ? 'text-zinc-400' : 'text-gray-500'}`}>
-                          Tema: {item.customDetails}
+                        <p className={`text-[11px] line-clamp-2 ${isDark ? 'text-zinc-400' : 'text-gray-600'}`}>
+                          Tema, Nome e Idade: {item.customDetails}
                         </p>
                       )}
                       <div className="flex items-center justify-between mt-2">
@@ -2521,15 +4901,33 @@ export function App() {
                 </div>
                 <button
                   type="button"
-                  onClick={handleSendCartWhatsApp}
+                  onClick={handleCheckoutCartOnSite}
                   className="w-full py-3 px-4 rounded-full bg-sr-gradient text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  <MessageCircle className="w-4 h-4" />
-                  Enviar Pedido Completo no WhatsApp
+                  <CreditCard className="w-4 h-4" />
+                  <span>Pagar pelo Site (Pix ou Cartão)</span>
                 </button>
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {/* Aviso Toast */}
+      {toast && (
+        <div
+          className={`fixed bottom-5 left-5 z-50 max-w-sm px-4 py-3 rounded-2xl border shadow-xl text-xs font-medium flex items-center gap-2 ${
+            toast.type === 'ok'
+              ? 'bg-[#14121B] text-white border-emerald-500/40'
+              : 'bg-[#14121B] text-white border-rose-500/40'
+          }`}
+        >
+          {toast.type === 'ok' ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          ) : (
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+          )}
+          <span>{toast.text}</span>
         </div>
       )}
 

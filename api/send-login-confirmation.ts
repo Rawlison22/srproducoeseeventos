@@ -1,42 +1,33 @@
-export const config = {
-  runtime: 'edge',
-};
+import type { VercelRequest, VercelResponse } from '@vercel/node';
 
 interface RequestPayload {
-  email: string;
+  email?: string;
   name?: string;
-  confirmUrl: string;
+  confirmUrl?: string;
 }
 
-export default async function handler(req: Request): Promise<Response> {
+export default async function handler(req: VercelRequest, res: VercelResponse) {
   if (req.method !== 'POST') {
-    return new Response(JSON.stringify({ error: 'Método não permitido' }), {
-      status: 405,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    return res.status(405).json({ error: 'Método não permitido' });
   }
 
   const apiKey = process.env.RESEND_API_KEY;
-  const fromEmail = process.env.RESEND_FROM_EMAIL || 'SR Produções e Eventos <onboarding@resend.dev>';
+  const fromEmail =
+    process.env.RESEND_FROM_EMAIL || 'SR Produções e Eventos <onboarding@resend.dev>';
+  const replyToEmail = process.env.RESEND_REPLY_TO || 'sonhorealizadopee@gmail.com';
 
   if (!apiKey) {
-    return new Response(JSON.stringify({ error: 'RESEND_API_KEY não configurada' }), {
-      status: 500,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    return res.status(500).json({ error: 'RESEND_API_KEY não configurada na Vercel' });
   }
 
   try {
-    const body = (await req.json()) as RequestPayload;
+    const body = (typeof req.body === 'string' ? JSON.parse(req.body) : req.body || {}) as RequestPayload;
     const email = String(body.email || '').trim();
     const name = String(body.name || '').trim();
     const confirmUrl = String(body.confirmUrl || '').trim();
 
     if (!email || !confirmUrl) {
-      return new Response(JSON.stringify({ error: 'E-mail e URL de confirmação são obrigatórios' }), {
-        status: 400,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      return res.status(400).json({ error: 'E-mail e URL de confirmação são obrigatórios' });
     }
 
     const greeting = name ? `Olá, ${name}!` : 'Olá!';
@@ -77,6 +68,7 @@ export default async function handler(req: Request): Promise<Response> {
       },
       body: JSON.stringify({
         from: fromEmail,
+        reply_to: replyToEmail,
         to: [email],
         subject: 'Foi você que fez login? — SR Produções e Eventos',
         html,
@@ -86,20 +78,11 @@ export default async function handler(req: Request): Promise<Response> {
     const data = await resendRes.json();
 
     if (!resendRes.ok) {
-      return new Response(JSON.stringify({ error: 'Falha ao enviar e-mail', details: data }), {
-        status: 502,
-        headers: { 'Content-Type': 'application/json' },
-      });
+      return res.status(502).json({ error: 'Falha ao enviar e-mail pelo Resend', details: data });
     }
 
-    return new Response(JSON.stringify({ ok: true, id: data.id }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    return res.status(200).json({ ok: true, id: data.id });
   } catch (err: any) {
-    return new Response(JSON.stringify({ error: err?.message || 'Erro interno ao enviar e-mail' }), {
-      status: 500,
-      headers: { 'Content-Type': 'application/json' },
-    });
+    return res.status(500).json({ error: err?.message || 'Erro interno ao enviar e-mail' });
   }
 }
