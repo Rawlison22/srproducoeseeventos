@@ -131,6 +131,15 @@ interface CheckoutPayload {
   clearCartOnSuccess?: boolean;
 }
 
+interface MercadoPagoPixSession {
+  paymentId: string;
+  status: string;
+  qrCode: string;
+  qrCodeBase64: string;
+  ticketUrl?: string;
+  expiresAt?: string | null;
+}
+
 const ORDER_STATUS_OPTIONS: OrderStatus[] = [
   'Preparando',
   'Pronto',
@@ -139,52 +148,6 @@ const ORDER_STATUS_OPTIONS: OrderStatus[] = [
 ];
 
 const DEFAULT_IMAGE = 'https://images.unsplash.com/photo-1558301211-0d8c8ddee6ec?auto=format&fit=crop&w=600&q=80';
-const PIX_KEY_DISPLAY = 'srproducoes.eventos@pix.com.br';
-const PIX_MERCHANT_NAME = 'SR PRODUCOES EVENTOS';
-const PIX_MERCHANT_CITY = 'CONDE PB';
-
-function formatEmvField(id: string, value: string): string {
-  const len = String(value.length).padStart(2, '0');
-  return `${id}${len}${value}`;
-}
-
-function computeCrc16Ccitt(payload: string): string {
-  let crc = 0xffff;
-  for (let i = 0; i < payload.length; i++) {
-    crc ^= payload.charCodeAt(i) << 8;
-    for (let bit = 0; bit < 8; bit++) {
-      if ((crc & 0x8000) !== 0) {
-        crc = ((crc << 1) ^ 0x1021) & 0xffff;
-      } else {
-        crc = (crc << 1) & 0xffff;
-      }
-    }
-  }
-  return crc.toString(16).toUpperCase().padStart(4, '0');
-}
-
-function buildPixBrCode(amount: number, txId: string): string {
-  const safeAmount = Math.max(0.01, Number(amount || 0)).toFixed(2);
-  const sanitizedTx = txId.replace(/[^A-Za-z0-9]/g, '').slice(0, 25) || 'PEDIDO';
-  const gui = formatEmvField('00', 'br.gov.bcb.pix');
-  const key = formatEmvField('01', PIX_KEY_DISPLAY.slice(0, 77));
-  const merchantAccountInfo = formatEmvField('26', `${gui}${key}`);
-  const additionalDataField = formatEmvField('62', formatEmvField('05', sanitizedTx));
-
-  const withoutCrc =
-    formatEmvField('00', '01') +
-    merchantAccountInfo +
-    formatEmvField('52', '0000') +
-    formatEmvField('53', '986') +
-    formatEmvField('54', safeAmount) +
-    formatEmvField('58', 'BR') +
-    formatEmvField('59', PIX_MERCHANT_NAME.slice(0, 25)) +
-    formatEmvField('60', PIX_MERCHANT_CITY.slice(0, 15)) +
-    additionalDataField +
-    '6304';
-
-  return `${withoutCrc}${computeCrc16Ccitt(withoutCrc)}`;
-}
 
 const LIGHT_CARD_GRADIENT_BORDER_STYLE: React.CSSProperties = {
   border: '1px solid transparent',
@@ -343,10 +306,10 @@ export function App() {
   const [pendingCheckout, setPendingCheckout] = useState<CheckoutPayload | null>(null);
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('pix');
   const [installments, setInstallments] = useState<number>(1);
-  const [pixTxCode, setPixTxCode] = useState<string>('');
-  const [pixReceiptInput, setPixReceiptInput] = useState<string>('');
-  const [pixConfirmedAmountInput, setPixConfirmedAmountInput] = useState<string>('');
-  const [pixAmountAcknowledged, setPixAmountAcknowledged] = useState<boolean>(false);
+  const [mpPixSession, setMpPixSession] = useState<MercadoPagoPixSession | null>(null);
+  const [generatingMpPix, setGeneratingMpPix] = useState<boolean>(false);
+  const [autoConfirmingOrder, setAutoConfirmingOrder] = useState<boolean>(false);
+  const finalizedMpPaymentIdsRef = useRef<Set<string>>(new Set());
   const [copiedPixCode, setCopiedPixCode] = useState<boolean>(false);
   const [cardHolderInput, setCardHolderInput] = useState('');
   const [cardNumberInput, setCardNumberInput] = useState('');
@@ -1468,6 +1431,53 @@ export function App() {
     setReplyingReviewId(null);
   };
 
+  const requestMercadoPagoPix = async (payload: CheckoutPayload) => {
+    setGeneratingMpPix(true);
+    setMpPixSession(null);
+    setPaymentError('');
+
+    try {
+      const description =
+        payload.items.length === 1
+          ? `${payload.items[0].quantity}x ${payload.items[0].productName}`.slice(0, 120)
+          : `Pedido SR Produções (${payload.items.reduce((acc, i) => acc + i.quantity, 0)} itens)`;
+
+      const response = await fetch('/api/mercadopago/create-pix', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          amount: payload.total,
+          description,
+          payerEmail: user?.email || userProfile?.email || 'cliente@srproducoes.com.br',
+          payerFirstName: userProfile?.firstName || userProfile?.username || 'Cliente',
+          payerLastName: userProfile?.lastName || 'SR',
+          externalReference: `SR-${user?.uid || 'anon'}-${Date.now()}`,
+        }),
+      });
+
+      const data = await response.json();
+      if (!response.ok || !data?.paymentId) {
+        setPaymentError(
+          data?.error || 'Não foi possível gerar o QR Code Pix no Mercado Pago.'
+        );
+        return;
+      }
+
+      setMpPixSession({
+        paymentId: String(data.paymentId),
+        status: String(data.status || 'pending'),
+        qrCode: String(data.qrCode || ''),
+        qrCodeBase64: String(data.qrCodeBase64 || ''),
+        ticketUrl: data.ticketUrl ? String(data.ticketUrl) : undefined,
+        expiresAt: data.expiresAt ?? null,
+      });
+    } catch {
+      setPaymentError('Falha de conexão ao gerar Pix em tempo real.');
+    } finally {
+      setGeneratingMpPix(false);
+    }
+  };
+
   const openPaymentModal = (payload: CheckoutPayload) => {
     if (!user) {
       setToast({ type: 'err', text: 'Faça login para realizar o pagamento e gerar seu pedido.' });
@@ -1475,24 +1485,24 @@ export function App() {
       return;
     }
     const defaultHolder = [userProfile?.firstName, userProfile?.lastName].filter(Boolean).join(' ').trim();
-    const generatedTxCode = `SR${Date.now().toString(36).toUpperCase().slice(-8)}`;
 
     setPendingCheckout(payload);
     setPaymentMethod('pix');
     setInstallments(1);
-    setPixTxCode(generatedTxCode);
-    setPixReceiptInput('');
-    setPixConfirmedAmountInput(payload.total.toFixed(2).replace('.', ','));
-    setPixAmountAcknowledged(false);
+    setMpPixSession(null);
+    setAutoConfirmingOrder(false);
     setCopiedPixCode(false);
     setCardHolderInput(defaultHolder);
     setCardNumberInput('');
     setCardExpiryInput('');
     setCardCvvInput('');
     setPaymentError('');
+
+    requestMercadoPagoPix(payload);
   };
 
   const handleCopyPixPayload = async (pixPayload: string) => {
+    if (!pixPayload) return;
     try {
       await navigator.clipboard.writeText(pixPayload);
       setCopiedPixCode(true);
@@ -1501,80 +1511,6 @@ export function App() {
     } catch {
       setToast({ type: 'err', text: 'Não foi possível copiar automaticamente.' });
     }
-  };
-
-  const validatePaymentInput = (expectedTotal: number): { valid: boolean; reference: string; errorMsg?: string } => {
-    if (paymentMethod === 'pix') {
-      if (!pixAmountAcknowledged) {
-        return {
-          valid: false,
-          reference: '',
-          errorMsg: `Marque a confirmação de ciência do valor exato de R$ ${expectedTotal.toFixed(2).replace('.', ',')} gerado no QR Code Pix.`,
-        };
-      }
-
-      const parsedConfirmedAmount = parseFloat(
-        pixConfirmedAmountInput.replace(/\s+/g, '').replace(',', '.')
-      );
-      if (Number.isNaN(parsedConfirmedAmount) || Math.abs(parsedConfirmedAmount - expectedTotal) > 0.01) {
-        return {
-          valid: false,
-          reference: '',
-          errorMsg: `O valor informado (R$ ${Number.isNaN(parsedConfirmedAmount) ? '0,00' : parsedConfirmedAmount.toFixed(2).replace('.', ',')}) não confere com o valor do QR Code Pix (R$ ${expectedTotal.toFixed(2).replace('.', ',')}).`,
-        };
-      }
-
-      const receiptClean = pixReceiptInput.trim();
-      if (receiptClean.length < 4) {
-        return {
-          valid: false,
-          reference: '',
-          errorMsg: 'Informe o código/ID do comprovante Pix (mínimo 4 caracteres) após realizar a transferência.',
-        };
-      }
-
-      return {
-        valid: true,
-        reference: `PIX-R$${expectedTotal.toFixed(2).replace('.', ',')}-${receiptClean.toUpperCase()}`,
-      };
-    }
-
-    const holderClean = cardHolderInput.trim();
-    const digitsOnly = cardNumberInput.replace(/\D/g, '');
-    const expiryClean = cardExpiryInput.trim();
-    const cvvDigits = cardCvvInput.replace(/\D/g, '');
-
-    if (holderClean.length < 3) {
-      return {
-        valid: false,
-        reference: '',
-        errorMsg: 'Informe o nome completo como está no cartão.',
-      };
-    }
-    if (digitsOnly.length < 13 || digitsOnly.length > 19) {
-      return {
-        valid: false,
-        reference: '',
-        errorMsg: 'Número de cartão de crédito inválido.',
-      };
-    }
-    if (!/^(0[1-9]|1[0-2])\/(\d{2}|\d{4})$/.test(expiryClean)) {
-      return {
-        valid: false,
-        reference: '',
-        errorMsg: 'Validade inválida. Use o formato MM/AA.',
-      };
-    }
-    if (cvvDigits.length < 3 || cvvDigits.length > 4) {
-      return {
-        valid: false,
-        reference: '',
-        errorMsg: 'Código de segurança (CVV) inválido.',
-      };
-    }
-
-    const last4 = digitsOnly.slice(-4);
-    return { valid: true, reference: `CARD-••••-${last4}` };
   };
 
   const userExistingReview = user
@@ -1773,13 +1709,93 @@ export function App() {
     };
   };
 
-  const handleConfirmValidatedPayment = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!pendingCheckout || processingPayment) return;
+  useEffect(() => {
+    if (
+      !pendingCheckout ||
+      paymentMethod !== 'pix' ||
+      !mpPixSession?.paymentId ||
+      mpPixSession.status === 'approved'
+    ) {
+      return;
+    }
 
-    const validation = validatePaymentInput(pendingCheckout.total);
-    if (!validation.valid) {
-      setPaymentError(validation.errorMsg || 'Verifique os dados do pagamento.');
+    const interval = setInterval(async () => {
+      try {
+        const res = await fetch(
+          `/api/mercadopago/check-payment?paymentId=${encodeURIComponent(mpPixSession.paymentId)}`
+        );
+        const data = await res.json();
+        if (!res.ok) return;
+
+        if (data.status === 'approved') {
+          clearInterval(interval);
+          setMpPixSession((prev) => (prev ? { ...prev, status: 'approved' } : prev));
+
+          if (finalizedMpPaymentIdsRef.current.has(mpPixSession.paymentId)) {
+            return;
+          }
+          finalizedMpPaymentIdsRef.current.add(mpPixSession.paymentId);
+          setAutoConfirmingOrder(true);
+
+          try {
+            const createdOrder = await createUniqueOrderInFirestore(
+              pendingCheckout.items,
+              pendingCheckout.total,
+              {
+                paymentMethod: 'pix',
+                paymentStatus: 'Pago',
+                paymentReference: `MP-PIX-${mpPixSession.paymentId}`,
+              }
+            );
+
+            if (pendingCheckout.clearCartOnSuccess) {
+              setCart([]);
+              setIsCartOpen(false);
+            }
+            setPendingCheckout(null);
+            setMpPixSession(null);
+            setToast({
+              type: 'ok',
+              text: `Pix aprovado! Pedido #${createdOrder.orderNumber} criado automaticamente.`,
+            });
+          } catch (err) {
+            console.error('Erro ao registrar pedido após aprovação do Pix:', err);
+            setPaymentError('Pix aprovado no Mercado Pago, mas houve erro ao salvar o pedido.');
+          } finally {
+            setAutoConfirmingOrder(false);
+          }
+        }
+      } catch {
+        // Continua verificando no próximo ciclo
+      }
+    }, 4000);
+
+    return () => clearInterval(interval);
+  }, [pendingCheckout, paymentMethod, mpPixSession?.paymentId, mpPixSession?.status]);
+
+  const handleConfirmCardPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingCheckout || processingPayment || paymentMethod !== 'credit_card') return;
+
+    const holderClean = cardHolderInput.trim();
+    const digitsOnly = cardNumberInput.replace(/\D/g, '');
+    const expiryClean = cardExpiryInput.trim();
+    const cvvDigits = cardCvvInput.replace(/\D/g, '');
+
+    if (holderClean.length < 3) {
+      setPaymentError('Informe o nome completo como está no cartão.');
+      return;
+    }
+    if (digitsOnly.length < 13 || digitsOnly.length > 19) {
+      setPaymentError('Número de cartão de crédito inválido.');
+      return;
+    }
+    if (!/^(0[1-9]|1[0-2])\/(\d{2}|\d{4})$/.test(expiryClean)) {
+      setPaymentError('Validade inválida. Use o formato MM/AA.');
+      return;
+    }
+    if (cvvDigits.length < 3 || cvvDigits.length > 4) {
+      setPaymentError('Código de segurança (CVV) inválido.');
       return;
     }
 
@@ -1787,13 +1803,14 @@ export function App() {
     setProcessingPayment(true);
 
     try {
+      const last4 = digitsOnly.slice(-4);
       const createdOrder = await createUniqueOrderInFirestore(
         pendingCheckout.items,
         pendingCheckout.total,
         {
-          paymentMethod,
+          paymentMethod: 'credit_card',
           paymentStatus: 'Pago',
-          paymentReference: validation.reference,
+          paymentReference: `CARD-••••-${last4}`,
           installments,
         }
       );
@@ -1805,10 +1822,10 @@ export function App() {
       setPendingCheckout(null);
       setToast({
         type: 'ok',
-        text: `Pagamento validado! Pedido #${createdOrder.orderNumber} gerado e enviado para andamento.`,
+        text: `Pagamento confirmado! Pedido #${createdOrder.orderNumber} gerado e enviado para andamento.`,
       });
     } catch (err) {
-      console.error('Erro ao validar pagamento e gerar pedido:', err);
+      console.error('Erro ao gerar pedido:', err);
       setPaymentError('Não foi possível concluir o pagamento e gerar o pedido. Tente novamente.');
     } finally {
       setProcessingPayment(false);
@@ -2125,9 +2142,6 @@ export function App() {
   };
 
   const reviewPhotoUrls = reviewMedia.filter((m) => m.type === 'image').map((m) => m.url);
-  const pixPayloadString = pendingCheckout
-    ? buildPixBrCode(pendingCheckout.total, pixTxCode)
-    : '';
 
   return (
     <div
@@ -2823,14 +2837,17 @@ export function App() {
               </div>
               <button
                 type="button"
-                onClick={() => setPendingCheckout(null)}
+                onClick={() => {
+                  setPendingCheckout(null);
+                  setMpPixSession(null);
+                }}
                 className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            <form onSubmit={handleConfirmValidatedPayment} className="space-y-4 text-xs">
+            <div className="space-y-4 text-xs">
               <div
                 className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 ${
                   isDark ? 'bg-[#1C1926] border-white/10' : 'bg-purple-50/50 border-purple-100'
@@ -2843,7 +2860,9 @@ export function App() {
                       : `${pendingCheckout.items.reduce((acc, i) => acc + i.quantity, 0)} itens no pedido`}
                   </p>
                   <p className="text-[11px] opacity-75 mt-0.5">
-                    Valor selecionado e confirmado para gerar o número do pedido.
+                    {paymentMethod === 'pix'
+                      ? 'O pedido é gerado automaticamente assim que o Pix for aprovado.'
+                      : 'Valor selecionado e confirmado para gerar o número do pedido.'}
                   </p>
                 </div>
                 <span className="text-lg font-bold text-sr-gradient shrink-0">
@@ -2860,6 +2879,9 @@ export function App() {
                     onClick={() => {
                       setPaymentMethod('pix');
                       setPaymentError('');
+                      if (!mpPixSession && !generatingMpPix) {
+                        requestMercadoPagoPix(pendingCheckout);
+                      }
                     }}
                     className={`p-3 rounded-2xl border flex items-center justify-center gap-2 font-semibold transition-all cursor-pointer ${
                       paymentMethod === 'pix'
@@ -2898,153 +2920,95 @@ export function App() {
                       isDark ? 'bg-[#1C1926] border-white/10 text-zinc-300' : 'bg-purple-50/50 border-purple-100 text-gray-700'
                     }`}
                   >
-                    <div className="flex flex-col sm:flex-row items-center gap-4">
-                      <div className="p-2.5 rounded-2xl bg-white shrink-0 shadow-xs">
-                        <QRCodeSVG value={pixPayloadString} size={136} level="M" />
-                      </div>
-                      <div className="flex-1 space-y-1.5 text-center sm:text-left">
-                        <p className="text-[11px] uppercase tracking-wider font-bold text-purple-400">
-                          QR Code Pix Gerado
-                        </p>
-                        <p className="text-xl font-bold text-sr-gradient">
-                          R$ {pendingCheckout.total.toFixed(2).replace('.', ',')}
-                        </p>
-                        <p className="opacity-80">
-                          Chave: <strong className="text-purple-300">{PIX_KEY_DISPLAY}</strong>
-                        </p>
-                        <p className="opacity-70">
-                          Ref. QR: <strong>{pixTxCode}</strong>
-                        </p>
-                      </div>
-                    </div>
+                    {generatingMpPix ? (
+                      <p className="text-center py-6 font-medium opacity-80">
+                        Gerando QR Code Pix em tempo real via Mercado Pago...
+                      </p>
+                    ) : mpPixSession ? (
+                      <>
+                        <div className="flex flex-col sm:flex-row items-center gap-4">
+                          <div className="p-2.5 rounded-2xl bg-white shrink-0 shadow-xs">
+                            {mpPixSession.qrCodeBase64 ? (
+                              <img
+                                src={`data:image/png;base64,${mpPixSession.qrCodeBase64}`}
+                                alt="QR Code Pix Mercado Pago"
+                                className="w-[136px] h-[136px] object-contain"
+                              />
+                            ) : mpPixSession.qrCode ? (
+                              <QRCodeSVG value={mpPixSession.qrCode} size={136} level="M" />
+                            ) : null}
+                          </div>
+                          <div className="flex-1 space-y-1.5 text-center sm:text-left">
+                            <p className="text-[11px] uppercase tracking-wider font-bold text-purple-400">
+                              QR Code Pix Mercado Pago
+                            </p>
+                            <p className="text-xl font-bold text-sr-gradient">
+                              R$ {pendingCheckout.total.toFixed(2).replace('.', ',')}
+                            </p>
+                            <p className="opacity-75">
+                              ID Pagamento: <strong>{mpPixSession.paymentId}</strong>
+                            </p>
+                            <p className="text-emerald-400 font-semibold">
+                              {autoConfirmingOrder || mpPixSession.status === 'approved'
+                                ? 'Pagamento aprovado! Gerando pedido...'
+                                : 'Aguardando pagamento automático...'}
+                            </p>
+                          </div>
+                        </div>
 
-                    <div>
-                      <div className="flex items-center justify-between mb-1">
-                        <span className="font-semibold">Pix Copia e Cola (valor exato):</span>
+                        {mpPixSession.qrCode && (
+                          <div>
+                            <div className="flex items-center justify-between mb-1">
+                              <span className="font-semibold">Pix Copia e Cola:</span>
+                              <button
+                                type="button"
+                                onClick={() => handleCopyPixPayload(mpPixSession.qrCode)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-purple-500/20 text-purple-200 hover:bg-purple-500/30 font-semibold cursor-pointer"
+                              >
+                                {copiedPixCode ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                                <span>{copiedPixCode ? 'Copiado' : 'Copiar código'}</span>
+                              </button>
+                            </div>
+                            <div
+                              className={`p-2 rounded-xl border font-mono text-[10px] break-all select-all ${
+                                isDark ? 'bg-[#14121B] border-white/10 text-zinc-400' : 'bg-white border-purple-200 text-gray-600'
+                              }`}
+                            >
+                              {mpPixSession.qrCode}
+                            </div>
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div className="flex items-center justify-between gap-2 py-2">
+                        <span className="opacity-80">QR Code Pix não disponível no momento.</span>
                         <button
                           type="button"
-                          onClick={() => handleCopyPixPayload(pixPayloadString)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-purple-500/20 text-purple-200 hover:bg-purple-500/30 font-semibold cursor-pointer"
+                          onClick={() => requestMercadoPagoPix(pendingCheckout)}
+                          className="px-3 py-1.5 rounded-xl bg-sr-gradient text-white font-semibold cursor-pointer"
                         >
-                          {copiedPixCode ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
-                          <span>{copiedPixCode ? 'Copiado' : 'Copiar código'}</span>
+                          Gerar novamente
                         </button>
                       </div>
-                      <div
-                        className={`p-2 rounded-xl border font-mono text-[10px] break-all select-all ${
-                          isDark ? 'bg-[#14121B] border-white/10 text-zinc-400' : 'bg-white border-purple-200 text-gray-600'
-                        }`}
-                      >
-                        {pixPayloadString}
-                      </div>
-                    </div>
-
-                    <label className="flex items-start gap-2 pt-1 cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={pixAmountAcknowledged}
-                        onChange={(e) => setPixAmountAcknowledged(e.target.checked)}
-                        className="mt-0.5 accent-purple-500"
-                      />
-                      <span>
-                        Estou ciente e confirmo que o QR Code Pix foi gerado no valor exato de{' '}
-                        <strong>R$ {pendingCheckout.total.toFixed(2).replace('.', ',')}</strong> referente ao pedido selecionado.
-                      </span>
-                    </label>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
-                      <div>
-                        <label className="block font-semibold mb-1">
-                          Validar valor transferido (R$) *
-                        </label>
-                        <input
-                          type="text"
-                          inputMode="decimal"
-                          required
-                          value={pixConfirmedAmountInput}
-                          onChange={(e) => setPixConfirmedAmountInput(e.target.value)}
-                          placeholder={pendingCheckout.total.toFixed(2).replace('.', ',')}
-                          className={`w-full px-3 py-2 rounded-xl border text-xs focus:outline-none ${
-                            isDark
-                              ? 'bg-[#14121B] border-white/15 text-zinc-100 placeholder-zinc-500'
-                              : 'bg-white border-purple-200 text-gray-800'
-                          }`}
-                        />
-                      </div>
-
-                      <div>
-                        <label className="block font-semibold mb-1">
-                          ID / Comprovante Pix *
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          value={pixReceiptInput}
-                          onChange={(e) => setPixReceiptInput(e.target.value)}
-                          placeholder="Ex: E1234567820261126..."
-                          className={`w-full px-3 py-2 rounded-xl border text-xs focus:outline-none ${
-                            isDark
-                              ? 'bg-[#14121B] border-white/15 text-zinc-100 placeholder-zinc-500'
-                              : 'bg-white border-purple-200 text-gray-800'
-                          }`}
-                        />
-                      </div>
-                    </div>
+                    )}
                   </div>
                 ) : (
-                  <div
-                    className={`p-3.5 rounded-2xl border space-y-2.5 ${
-                      isDark ? 'bg-[#1C1926] border-white/10 text-zinc-300' : 'bg-purple-50/50 border-purple-100 text-gray-700'
-                    }`}
-                  >
-                    <div>
-                      <label className="block font-semibold text-[11px] mb-1">
-                        Nome impresso no cartão *
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        value={cardHolderInput}
-                        onChange={(e) => setCardHolderInput(e.target.value)}
-                        placeholder="Nome completo"
-                        className={`w-full px-3 py-2 rounded-xl border text-xs focus:outline-none ${
-                          isDark
-                            ? 'bg-[#14121B] border-white/15 text-zinc-100 placeholder-zinc-500'
-                            : 'bg-white border-purple-200 text-gray-800'
-                        }`}
-                      />
-                    </div>
-
-                    <div>
-                      <label className="block font-semibold text-[11px] mb-1">
-                        Número do cartão *
-                      </label>
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        required
-                        value={cardNumberInput}
-                        onChange={(e) => setCardNumberInput(e.target.value)}
-                        placeholder="0000 0000 0000 0000"
-                        className={`w-full px-3 py-2 rounded-xl border text-xs focus:outline-none ${
-                          isDark
-                            ? 'bg-[#14121B] border-white/15 text-zinc-100 placeholder-zinc-500'
-                            : 'bg-white border-purple-200 text-gray-800'
-                        }`}
-                      />
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-2">
+                  <form onSubmit={handleConfirmCardPayment} className="space-y-3">
+                    <div
+                      className={`p-3.5 rounded-2xl border space-y-2.5 ${
+                        isDark ? 'bg-[#1C1926] border-white/10 text-zinc-300' : 'bg-purple-50/50 border-purple-100 text-gray-700'
+                      }`}
+                    >
                       <div>
                         <label className="block font-semibold text-[11px] mb-1">
-                          Validade *
+                          Nome impresso no cartão *
                         </label>
                         <input
                           type="text"
                           required
-                          value={cardExpiryInput}
-                          onChange={(e) => setCardExpiryInput(e.target.value)}
-                          placeholder="MM/AA"
+                          value={cardHolderInput}
+                          onChange={(e) => setCardHolderInput(e.target.value)}
+                          placeholder="Nome completo"
                           className={`w-full px-3 py-2 rounded-xl border text-xs focus:outline-none ${
                             isDark
                               ? 'bg-[#14121B] border-white/15 text-zinc-100 placeholder-zinc-500'
@@ -3055,15 +3019,15 @@ export function App() {
 
                       <div>
                         <label className="block font-semibold text-[11px] mb-1">
-                          CVV *
+                          Número do cartão *
                         </label>
                         <input
                           type="text"
                           inputMode="numeric"
                           required
-                          value={cardCvvInput}
-                          onChange={(e) => setCardCvvInput(e.target.value)}
-                          placeholder="123"
+                          value={cardNumberInput}
+                          onChange={(e) => setCardNumberInput(e.target.value)}
+                          placeholder="0000 0000 0000 0000"
                           className={`w-full px-3 py-2 rounded-xl border text-xs focus:outline-none ${
                             isDark
                               ? 'bg-[#14121B] border-white/15 text-zinc-100 placeholder-zinc-500'
@@ -3072,46 +3036,85 @@ export function App() {
                         />
                       </div>
 
-                      <div>
-                        <label className="block font-semibold text-[11px] mb-1">
-                          Parcelas
-                        </label>
-                        <select
-                          value={installments}
-                          onChange={(e) => setInstallments(Number(e.target.value))}
-                          className={`w-full px-2.5 py-2 rounded-xl border text-xs focus:outline-none ${
-                            isDark ? 'bg-[#14121B] border-white/15 text-zinc-100' : 'bg-white border-purple-200 text-gray-800'
-                          }`}
-                        >
-                          {[1, 2, 3, 4, 6].map((n) => (
-                            <option key={n} value={n}>
-                              {n}x R$ {(pendingCheckout.total / n).toFixed(2).replace('.', ',')}
-                            </option>
-                          ))}
-                        </select>
+                      <div className="grid grid-cols-3 gap-2">
+                        <div>
+                          <label className="block font-semibold text-[11px] mb-1">
+                            Validade *
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={cardExpiryInput}
+                            onChange={(e) => setCardExpiryInput(e.target.value)}
+                            placeholder="MM/AA"
+                            className={`w-full px-3 py-2 rounded-xl border text-xs focus:outline-none ${
+                              isDark
+                                ? 'bg-[#14121B] border-white/15 text-zinc-100 placeholder-zinc-500'
+                                : 'bg-white border-purple-200 text-gray-800'
+                            }`}
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block font-semibold text-[11px] mb-1">
+                            CVV *
+                          </label>
+                          <input
+                            type="text"
+                            inputMode="numeric"
+                            required
+                            value={cardCvvInput}
+                            onChange={(e) => setCardCvvInput(e.target.value)}
+                            placeholder="123"
+                            className={`w-full px-3 py-2 rounded-xl border text-xs focus:outline-none ${
+                              isDark
+                                ? 'bg-[#14121B] border-white/15 text-zinc-100 placeholder-zinc-500'
+                                : 'bg-white border-purple-200 text-gray-800'
+                            }`}
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block font-semibold text-[11px] mb-1">
+                            Parcelas
+                          </label>
+                          <select
+                            value={installments}
+                            onChange={(e) => setInstallments(Number(e.target.value))}
+                            className={`w-full px-2.5 py-2 rounded-xl border text-xs focus:outline-none ${
+                              isDark ? 'bg-[#14121B] border-white/15 text-zinc-100' : 'bg-white border-purple-200 text-gray-800'
+                            }`}
+                          >
+                            {[1, 2, 3, 4, 6].map((n) => (
+                              <option key={n} value={n}>
+                                {n}x R$ {(pendingCheckout.total / n).toFixed(2).replace('.', ',')}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
                       </div>
                     </div>
-                  </div>
+
+                    <button
+                      type="submit"
+                      disabled={processingPayment}
+                      className="w-full py-3 px-4 rounded-full bg-sr-gradient text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-lg cursor-pointer disabled:opacity-60"
+                    >
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>
+                        {processingPayment
+                          ? 'Validando valor e gerando pedido...'
+                          : 'Validar pagamento e gerar pedido (Cartão de crédito)'}
+                      </span>
+                    </button>
+                  </form>
                 )}
               </div>
 
               {paymentError && (
                 <p className="text-xs text-rose-400 font-semibold">{paymentError}</p>
               )}
-
-              <button
-                type="submit"
-                disabled={processingPayment}
-                className="w-full py-3 px-4 rounded-full bg-sr-gradient text-white font-semibold text-sm flex items-center justify-center gap-2 shadow-lg cursor-pointer disabled:opacity-60"
-              >
-                <CheckCircle2 className="w-4 h-4" />
-                <span>
-                  {processingPayment
-                    ? 'Validando valor e gerando pedido...'
-                    : `Validar pagamento e gerar pedido (${paymentMethod === 'pix' ? 'Pix' : 'Cartão de crédito'})`}
-                </span>
-              </button>
-            </form>
+            </div>
           </div>
         </div>
       )}
