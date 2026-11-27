@@ -140,6 +140,16 @@ interface MercadoPagoPixSession {
   expiresAt?: string | null;
 }
 
+interface PersistedPixCheckout {
+  userId: string;
+  savedAtMs: number;
+  pendingCheckout: CheckoutPayload;
+  mpPixSession: MercadoPagoPixSession;
+}
+
+const PIX_SESSION_STORAGE_KEY = 'sr_mp_pix_session_v1';
+const PIX_SESSION_MAX_AGE_MS = 30 * 60 * 1000;
+
 const ORDER_STATUS_OPTIONS: OrderStatus[] = [
   'Preparando',
   'Pronto',
@@ -251,6 +261,43 @@ function formatDateBR(isoDate: string): string {
   const parts = isoDate.split('-');
   if (parts.length !== 3) return isoDate;
   return `${parts[2]}/${parts[1]}/${parts[0]}`;
+}
+
+function savePersistedPixSession(data: PersistedPixCheckout | null): void {
+  try {
+    if (!data) {
+      localStorage.removeItem(PIX_SESSION_STORAGE_KEY);
+      return;
+    }
+    localStorage.setItem(PIX_SESSION_STORAGE_KEY, JSON.stringify(data));
+  } catch {
+    // Ignora falhas de armazenamento (ex.: modo privado restrito)
+  }
+}
+
+function readPersistedPixSession(): PersistedPixCheckout | null {
+  try {
+    const raw = localStorage.getItem(PIX_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PersistedPixCheckout;
+    if (
+      !parsed ||
+      !parsed.userId ||
+      !parsed.pendingCheckout ||
+      !parsed.mpPixSession?.paymentId ||
+      typeof parsed.savedAtMs !== 'number'
+    ) {
+      localStorage.removeItem(PIX_SESSION_STORAGE_KEY);
+      return null;
+    }
+    if (Date.now() - parsed.savedAtMs > PIX_SESSION_MAX_AGE_MS) {
+      localStorage.removeItem(PIX_SESSION_STORAGE_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
 }
 
 function fileToCompressedDataUrl(file: File, maxWidth = 720, quality = 0.72): Promise<string> {
@@ -602,10 +649,20 @@ export function App() {
           setIsAdmin(false);
           setUserProfile(null);
         }
+
+        const savedPix = readPersistedPixSession();
+        if (savedPix && savedPix.userId === currentUser.uid) {
+          setPendingCheckout(savedPix.pendingCheckout);
+          setPaymentMethod('pix');
+          setMpPixSession(savedPix.mpPixSession);
+          setPaymentError('');
+        }
       } else {
         setIsAdmin(false);
         setUserProfile(null);
         setOrders([]);
+        setPendingCheckout(null);
+        setMpPixSession(null);
         setIsProfileModalOpen(false);
         setIsUsersModalOpen(false);
         setIsOrdersModalOpen(false);
@@ -619,6 +676,18 @@ export function App() {
     });
     return () => unsubAuth();
   }, []);
+
+  useEffect(() => {
+    if (!user) return;
+    if (pendingCheckout && paymentMethod === 'pix' && mpPixSession?.paymentId) {
+      savePersistedPixSession({
+        userId: user.uid,
+        savedAtMs: Date.now(),
+        pendingCheckout,
+        mpPixSession,
+      });
+    }
+  }, [user, pendingCheckout, paymentMethod, mpPixSession]);
 
   useEffect(() => {
     stopReviewCameraStream();
@@ -1463,14 +1532,24 @@ export function App() {
         return;
       }
 
-      setMpPixSession({
+      const session: MercadoPagoPixSession = {
         paymentId: String(data.paymentId),
         status: String(data.status || 'pending'),
         qrCode: String(data.qrCode || ''),
         qrCodeBase64: String(data.qrCodeBase64 || ''),
         ticketUrl: data.ticketUrl ? String(data.ticketUrl) : undefined,
         expiresAt: data.expiresAt ?? null,
-      });
+      };
+
+      setMpPixSession(session);
+      if (user) {
+        savePersistedPixSession({
+          userId: user.uid,
+          savedAtMs: Date.now(),
+          pendingCheckout: payload,
+          mpPixSession: session,
+        });
+      }
     } catch {
       setPaymentError('Falha de conexão ao gerar Pix em tempo real.');
     } finally {
@@ -1666,8 +1745,37 @@ export function App() {
       paymentStatus: PaymentStatus;
       paymentReference: string;
       installments?: number;
-    }
+    },
+    fixedDocId?: string
   ): Promise<OrderRecord> => {
+    if (fixedDocId) {
+      const orderRef = doc(db, 'orders', fixedDocId);
+      const existingDoc = await getDoc(orderRef);
+      if (existingDoc.exists()) {
+        const existingData = existingDoc.data();
+        return {
+          id: existingDoc.id,
+          orderNumber: existingData.orderNumber ?? existingDoc.id,
+          userId: existingData.userId ?? user?.uid ?? 'guest',
+          customerName: existingData.customerName ?? '',
+          customerUsername: existingData.customerUsername ?? '',
+          customerEmail: existingData.customerEmail ?? '',
+          customerPhone: existingData.customerPhone ?? '',
+          paymentMethod: existingData.paymentMethod ?? paymentInfo.paymentMethod,
+          paymentStatus: existingData.paymentStatus ?? 'Pago',
+          paymentReference: existingData.paymentReference ?? paymentInfo.paymentReference,
+          installments: existingData.installments ? Number(existingData.installments) : undefined,
+          adminNotified: Boolean(existingData.adminNotified ?? true),
+          adminSeen: Boolean(existingData.adminSeen ?? false),
+          items: Array.isArray(existingData.items) ? existingData.items : items,
+          total: Number(existingData.total ?? orderTotal),
+          status: existingData.status ?? 'Preparando',
+          adminNote: existingData.adminNote ?? '',
+          createdAtMs: Number(existingData.createdAtMs ?? Date.now()),
+        };
+      }
+    }
+
     let orderCode = generateOrderCode();
     for (let attempt = 0; attempt < 5; attempt++) {
       const existingSnap = await getDocs(
@@ -1702,6 +1810,15 @@ export function App() {
       createdAt: serverTimestamp(),
     };
 
+    if (fixedDocId) {
+      const orderRef = doc(db, 'orders', fixedDocId);
+      await setDoc(orderRef, payload, { merge: true });
+      return {
+        id: fixedDocId,
+        ...payload,
+      };
+    }
+
     const docRef = await addDoc(collection(db, 'orders'), payload);
     return {
       id: docRef.id,
@@ -1719,22 +1836,26 @@ export function App() {
       return;
     }
 
-    const interval = setInterval(async () => {
+    const currentPaymentId = mpPixSession.paymentId;
+    const deterministicOrderDocId = `mp_pix_${currentPaymentId}`;
+    let cancelled = false;
+
+    const verifyPaymentStatus = async () => {
+      if (cancelled) return;
       try {
         const res = await fetch(
-          `/api/mercadopago/check-payment?paymentId=${encodeURIComponent(mpPixSession.paymentId)}`
+          `/api/mercadopago/check-payment?paymentId=${encodeURIComponent(currentPaymentId)}`
         );
         const data = await res.json();
-        if (!res.ok) return;
+        if (!res.ok || cancelled) return;
 
         if (data.status === 'approved') {
-          clearInterval(interval);
           setMpPixSession((prev) => (prev ? { ...prev, status: 'approved' } : prev));
 
-          if (finalizedMpPaymentIdsRef.current.has(mpPixSession.paymentId)) {
+          if (finalizedMpPaymentIdsRef.current.has(currentPaymentId)) {
             return;
           }
-          finalizedMpPaymentIdsRef.current.add(mpPixSession.paymentId);
+          finalizedMpPaymentIdsRef.current.add(currentPaymentId);
           setAutoConfirmingOrder(true);
 
           try {
@@ -1744,9 +1865,12 @@ export function App() {
               {
                 paymentMethod: 'pix',
                 paymentStatus: 'Pago',
-                paymentReference: `MP-PIX-${mpPixSession.paymentId}`,
-              }
+                paymentReference: `MP-PIX-${currentPaymentId}`,
+              },
+              deterministicOrderDocId
             );
+
+            savePersistedPixSession(null);
 
             if (pendingCheckout.clearCartOnSuccess) {
               setCart([]);
@@ -1760,17 +1884,26 @@ export function App() {
             });
           } catch (err) {
             console.error('Erro ao registrar pedido após aprovação do Pix:', err);
+            finalizedMpPaymentIdsRef.current.delete(currentPaymentId);
             setPaymentError('Pix aprovado no Mercado Pago, mas houve erro ao salvar o pedido.');
           } finally {
-            setAutoConfirmingOrder(false);
+            if (!cancelled) {
+              setAutoConfirmingOrder(false);
+            }
           }
         }
       } catch {
         // Continua verificando no próximo ciclo
       }
-    }, 4000);
+    };
 
-    return () => clearInterval(interval);
+    verifyPaymentStatus();
+    const interval = setInterval(verifyPaymentStatus, 4000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
   }, [pendingCheckout, paymentMethod, mpPixSession?.paymentId, mpPixSession?.status]);
 
   const handleConfirmCardPayment = async (e: React.FormEvent) => {
@@ -1814,6 +1947,8 @@ export function App() {
           installments,
         }
       );
+
+      savePersistedPixSession(null);
 
       if (pendingCheckout.clearCartOnSuccess) {
         setCart([]);
@@ -2047,6 +2182,9 @@ export function App() {
   };
 
   const handleLogout = async () => {
+    savePersistedPixSession(null);
+    setPendingCheckout(null);
+    setMpPixSession(null);
     setIsMenuDrawerOpen(false);
     setIsProfileModalOpen(false);
     await signOut(auth);
@@ -2838,6 +2976,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => {
+                  savePersistedPixSession(null);
                   setPendingCheckout(null);
                   setMpPixSession(null);
                 }}
