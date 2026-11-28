@@ -133,6 +133,15 @@ interface MessageNotificationPopupData {
   threadUserId: string;
   senderName: string;
   previewText: string;
+  kind?: 'chat' | 'order';
+}
+
+interface CustomerOrderSig {
+  status: string;
+  adminNote: string;
+  paymentStatus: string;
+  finalized: boolean;
+  itemsSig: string;
 }
 
 interface NotificationPrefs {
@@ -529,6 +538,8 @@ export function App() {
   const [savingOrderId, setSavingOrderId] = useState<string | null>(null);
   const [togglingFinalizeOrderId, setTogglingFinalizeOrderId] = useState<string | null>(null);
   const seenNotifiedOrderIdsRef = useRef<Set<string>>(new Set());
+  const customerOrderSigsRef = useRef<Map<string, CustomerOrderSig>>(new Map());
+  const customerOrdersInitializedRef = useRef<boolean>(false);
 
   // Pedido Manual (Admin)
   const [showManualOrderNotice, setShowManualOrderNotice] = useState(false);
@@ -684,8 +695,11 @@ export function App() {
     }, 320);
   };
 
-  const triggerMessagePopup = (data: MessageNotificationPopupData) => {
-    if (isChatOpenRef.current) return;
+  const triggerMessagePopup = (
+    data: MessageNotificationPopupData,
+    options?: { ignoreChatOpen?: boolean; durationMs?: number }
+  ) => {
+    if (isChatOpenRef.current && !options?.ignoreChatOpen) return;
     if (!notifPrefsRef.current.popupsEnabled) return;
 
     clearPopupTimers();
@@ -703,7 +717,7 @@ export function App() {
       popupClearTimerRef.current = window.setTimeout(() => {
         setPopupData(null);
       }, 320);
-    }, 3500);
+    }, options?.durationMs ?? 3500);
   };
 
   const updateNotifPrefs = (patch: Partial<NotificationPrefs>) => {
@@ -1046,6 +1060,9 @@ export function App() {
       return;
     }
 
+    customerOrdersInitializedRef.current = false;
+    customerOrderSigsRef.current.clear();
+
     const ordersRef = collection(db, 'orders');
     const qOrders = isAdmin
       ? query(ordersRef, orderBy('createdAtMs', 'desc'))
@@ -1083,6 +1100,93 @@ export function App() {
         };
       });
       parsed.sort((a, b) => b.createdAtMs - a.createdAtMs);
+
+      if (!isAdmin) {
+        // Cliente: avisa (áudio + popup) a cada atualização feita pela loja no pedido
+        const sigsMap = customerOrderSigsRef.current;
+        const buildSig = (o: OrderRecord): CustomerOrderSig => ({
+          status: o.status,
+          adminNote: o.adminNote || '',
+          paymentStatus: String(o.paymentStatus || ''),
+          finalized: Boolean(o.finalized),
+          itemsSig: `${o.total}|${JSON.stringify(o.items)}`,
+        });
+
+        if (!customerOrdersInitializedRef.current) {
+          parsed.forEach((o) => sigsMap.set(o.id, buildSig(o)));
+          customerOrdersInitializedRef.current = true;
+        } else {
+          const updates: { title: string; text: string }[] = [];
+
+          parsed.forEach((o) => {
+            const next = buildSig(o);
+            const prev = sigsMap.get(o.id);
+            sigsMap.set(o.id, next);
+
+            if (!prev) {
+              // Pedido novo: só avisa se foi lançado pela loja (pedido manual)
+              if (o.isManual) {
+                updates.push({
+                  title: `Novo pedido #${o.orderNumber}`,
+                  text: 'A SR Produções e Eventos adicionou um pedido para você.',
+                });
+              }
+              return;
+            }
+
+            const changes: string[] = [];
+            if (prev.status !== next.status) {
+              changes.push(`Status: ${prev.status} → ${next.status}`);
+            }
+            if (prev.adminNote !== next.adminNote) {
+              changes.push(
+                next.adminNote
+                  ? `Mensagem da loja: ${next.adminNote}`
+                  : 'A observação da loja foi removida'
+              );
+            }
+            if (prev.paymentStatus !== next.paymentStatus) {
+              changes.push(`Pagamento: ${next.paymentStatus}`);
+            }
+            if (prev.finalized !== next.finalized) {
+              changes.push(next.finalized ? 'Pedido finalizado' : 'Pedido reaberto');
+            }
+            if (prev.itemsSig !== next.itemsSig) {
+              changes.push('Itens ou valor do pedido atualizados');
+            }
+
+            if (changes.length > 0) {
+              updates.push({
+                title: `Pedido #${o.orderNumber} atualizado`,
+                text: changes.join(' • '),
+              });
+            }
+          });
+
+          // Remove assinaturas de pedidos que não existem mais
+          const currentIds = new Set(parsed.map((o) => o.id));
+          Array.from(sigsMap.keys()).forEach((id) => {
+            if (!currentIds.has(id)) sigsMap.delete(id);
+          });
+
+          if (updates.length > 0) {
+            if (notifPrefsRef.current.soundEnabled) {
+              playNotificationSound();
+            }
+            const first = updates[0];
+            triggerMessagePopup(
+              {
+                id: `order-${Date.now()}`,
+                threadUserId: '',
+                senderName: updates.length === 1 ? first.title : `${updates.length} pedidos atualizados`,
+                previewText: updates.length === 1 ? first.text : `${first.title}: ${first.text}`,
+                kind: 'order',
+              },
+              { ignoreChatOpen: true }
+            );
+          }
+        }
+      }
 
       if (isAdmin) {
         const newlyArrived = parsed.filter(
@@ -1363,24 +1467,80 @@ export function App() {
       setIsAuthModalOpen(true);
       return;
     }
-    dismissPopupImmediately();
     setIsMenuDrawerOpen(false);
     if (isAdmin) {
       if (targetUserId) {
         setSelectedChatUserId(targetUserId);
-        updateDoc(doc(db, 'chats', targetUserId), {
-          unreadByAdmin: false,
-          unreadCountAdmin: 0,
-        }).catch(() => {});
+        markChatThreadAsViewed(targetUserId);
       }
     } else {
       setSelectedChatUserId(user.uid);
+      markChatThreadAsViewed(user.uid);
+    }
+    setIsChatModalOpen(true);
+  };
+
+  // Fonte única para "visualizar" uma conversa: limpa não lidas e fecha o popup.
+  const markChatThreadAsViewed = (threadUserId: string | null | undefined) => {
+    if (!user || !threadUserId) return;
+    dismissPopupImmediately();
+    if (isAdmin) {
+      updateDoc(doc(db, 'chats', threadUserId), {
+        unreadByAdmin: false,
+        unreadCountAdmin: 0,
+      }).catch(() => {});
+    } else {
       updateDoc(doc(db, 'chats', user.uid), {
         unreadCountCustomer: 0,
       }).catch(() => {});
     }
-    setIsChatModalOpen(true);
   };
+  const openChatRef = useRef<(targetUserId?: string) => void>(() => {});
+  openChatRef.current = handleOpenChatModal;
+  const markChatViewedRef = useRef<(threadUserId: string | null | undefined) => void>(() => {});
+  markChatViewedRef.current = markChatThreadAsViewed;
+
+  // Redirecionamentos externos para o chat: link com #chat, ?chat=1 ou ?chat=<idDoCliente> (admin)
+  useEffect(() => {
+    if (!authReady || !user) return;
+
+    const handleChatRedirect = () => {
+      const url = new URL(window.location.href);
+      const queryChat = url.searchParams.get('chat');
+      const hashIsChat = url.hash === '#chat' || url.hash.startsWith('#chat=');
+      if (queryChat === null && !hashIsChat) return;
+
+      const hashTarget = url.hash.startsWith('#chat=') ? url.hash.slice(6) : '';
+      const target = (queryChat && queryChat !== '1' ? queryChat : hashTarget) || undefined;
+
+      url.searchParams.delete('chat');
+      if (hashIsChat) url.hash = '';
+      window.history.replaceState({}, '', url.pathname + url.search + url.hash);
+
+      openChatRef.current(target);
+    };
+
+    handleChatRedirect();
+    window.addEventListener('hashchange', handleChatRedirect);
+    return () => window.removeEventListener('hashchange', handleChatRedirect);
+  }, [authReady, user]);
+
+  // Chat aberto + aba voltou a ficar visível/focada = mensagens vistas
+  useEffect(() => {
+    if (!user || !isChatModalOpen) return;
+
+    const onViewed = () => {
+      if (document.visibilityState !== 'visible') return;
+      markChatViewedRef.current(isAdmin ? selectedChatUserIdRef.current : user.uid);
+    };
+
+    document.addEventListener('visibilitychange', onViewed);
+    window.addEventListener('focus', onViewed);
+    return () => {
+      document.removeEventListener('visibilitychange', onViewed);
+      window.removeEventListener('focus', onViewed);
+    };
+  }, [user, isAdmin, isChatModalOpen]);
 
   const handleSendChatMessage = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -6978,15 +7138,25 @@ export function App() {
           tabIndex={0}
           onClick={() => {
             const targetId = popupData.threadUserId;
+            const isOrderPopup = popupData.kind === 'order';
             dismissPopupImmediately();
-            handleOpenChatModal(targetId);
+            if (isOrderPopup) {
+              handleOpenOrdersModal();
+            } else {
+              handleOpenChatModal(targetId);
+            }
           }}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
               const targetId = popupData.threadUserId;
+              const isOrderPopup = popupData.kind === 'order';
               dismissPopupImmediately();
-              handleOpenChatModal(targetId);
+              if (isOrderPopup) {
+                handleOpenOrdersModal();
+              } else {
+                handleOpenChatModal(targetId);
+              }
             }
           }}
           className={`fixed bottom-24 right-4 sm:right-6 z-[55] w-[calc(100vw-2rem)] max-w-xs rounded-2xl p-3.5 border shadow-2xl backdrop-blur-md cursor-pointer transition-all duration-300 ease-out ${
@@ -7001,7 +7171,11 @@ export function App() {
         >
           <div className="flex items-start gap-2.5">
             <div className="w-8 h-8 rounded-full bg-sr-gradient text-white flex items-center justify-center shrink-0 mt-0.5">
-              <MessageSquare className="w-4 h-4" />
+              {popupData.kind === 'order' ? (
+                <ClipboardList className="w-4 h-4" />
+              ) : (
+                <MessageSquare className="w-4 h-4" />
+              )}
             </div>
             <div className="flex-1 min-w-0">
               <div className="flex items-center justify-between gap-2">
