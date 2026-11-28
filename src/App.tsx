@@ -7,7 +7,7 @@ import {
   ChevronLeft, ChevronRight, Maximize2, CirclePlus, CheckCircle2, AlertCircle,
   Users, ClipboardList, Send, Video, CornerDownRight, CreditCard, QrCode, Zap,
   ChevronDown, ChevronUp, BellRing, Lock, Copy, Check, Menu, Settings, LogIn,
-  Archive, RotateCw, MessageSquare
+  Archive, RotateCw, MessageSquare, Volume2, VolumeX, Bell, BellOff
 } from 'lucide-react';
 import {
   onAuthStateChanged,
@@ -115,6 +115,8 @@ interface ChatThread {
   lastMessageAtMs: number;
   lastSenderRole: 'customer' | 'admin';
   unreadByAdmin?: boolean;
+  unreadCountAdmin?: number;
+  unreadCountCustomer?: number;
 }
 
 interface ChatMessage {
@@ -124,6 +126,18 @@ interface ChatMessage {
   senderDisplayName: string;
   text: string;
   createdAtMs: number;
+}
+
+interface MessageNotificationPopupData {
+  id: string;
+  threadUserId: string;
+  senderName: string;
+  previewText: string;
+}
+
+interface NotificationPrefs {
+  soundEnabled: boolean;
+  popupsEnabled: boolean;
 }
 
 interface CartItem {
@@ -174,6 +188,7 @@ interface PersistedPixCheckout {
 
 const PIX_SESSION_STORAGE_KEY = 'sr_mp_pix_session_v1';
 const PIX_SESSION_MAX_AGE_MS = 30 * 60 * 1000;
+const NOTIF_PREFS_STORAGE_KEY = 'sr_chat_notif_prefs_v1';
 
 const ORDER_STATUS_OPTIONS: OrderStatus[] = [
   'Preparando',
@@ -267,6 +282,67 @@ const INITIAL_PRODUCTS: Omit<Product, 'id'>[] = [
 const WHATSAPP_NUMBER = '5583999860527';
 const INSTAGRAM_URL = 'https://www.instagram.com/sr_producoeseeventos/';
 
+function readNotifPrefs(): NotificationPrefs {
+  try {
+    const raw = localStorage.getItem(NOTIF_PREFS_STORAGE_KEY);
+    if (!raw) return { soundEnabled: true, popupsEnabled: true };
+    const parsed = JSON.parse(raw);
+    return {
+      soundEnabled: parsed?.soundEnabled !== false,
+      popupsEnabled: parsed?.popupsEnabled !== false,
+    };
+  } catch {
+    return { soundEnabled: true, popupsEnabled: true };
+  }
+}
+
+function saveNotifPrefs(prefs: NotificationPrefs): void {
+  try {
+    localStorage.setItem(NOTIF_PREFS_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignora falhas de armazenamento
+  }
+}
+
+function playNotificationSound(): void {
+  try {
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+    }
+
+    const now = ctx.currentTime;
+    const notes = [
+      { freq: 783.99, start: 0, duration: 0.14 },     // G5
+      { freq: 1046.5, start: 0.13, duration: 0.24 },  // C6
+    ];
+
+    notes.forEach(({ freq, start, duration }) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + start);
+
+      gain.gain.setValueAtTime(0.0001, now + start);
+      gain.gain.exponentialRampToValueAtTime(0.14, now + start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + start + duration);
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + start);
+      osc.stop(now + start + duration + 0.02);
+    });
+
+    setTimeout(() => {
+      ctx.close().catch(() => {});
+    }, 700);
+  } catch {
+    // Ignora caso o navegador bloqueie áudio sem gesto prévio
+  }
+}
+
 function normalizeUsername(raw: string): string {
   return raw.trim().toLowerCase().replace(/^@+/, '').replace(/\s+/g, '');
 }
@@ -318,7 +394,7 @@ function savePersistedPixSession(data: PersistedPixCheckout | null): void {
     }
     localStorage.setItem(PIX_SESSION_STORAGE_KEY, JSON.stringify(data));
   } catch {
-    // Ignora falhas de armazenamento (ex.: modo privado restrito)
+    // Ignora falhas de armazenamento
   }
 }
 
@@ -461,7 +537,7 @@ export function App() {
   const [manualAdminNote, setManualAdminNote] = useState('');
   const [savingManualOrder, setSavingManualOrder] = useState(false);
 
-  // Chat em tempo real
+  // Chat em tempo real + som + pop-up + configurações
   const [isChatModalOpen, setIsChatModalOpen] = useState(false);
   const [chatThreads, setChatThreads] = useState<ChatThread[]>([]);
   const [selectedChatUserId, setSelectedChatUserId] = useState<string | null>(null);
@@ -469,6 +545,33 @@ export function App() {
   const [chatInputText, setChatInputText] = useState('');
   const [sendingChatMessage, setSendingChatMessage] = useState(false);
   const chatMessagesEndRef = useRef<HTMLDivElement | null>(null);
+
+  const [notifPrefs, setNotifPrefs] = useState<NotificationPrefs>(() => readNotifPrefs());
+  const notifPrefsRef = useRef<NotificationPrefs>(notifPrefs);
+  notifPrefsRef.current = notifPrefs;
+
+  const isChatOpenRef = useRef<boolean>(false);
+  isChatOpenRef.current = isChatModalOpen;
+
+  const selectedChatUserIdRef = useRef<string | null>(null);
+  selectedChatUserIdRef.current = selectedChatUserId;
+
+  const [customerUnreadCount, setCustomerUnreadCount] = useState<number>(0);
+  const [customerThreadMeta, setCustomerThreadMeta] = useState<{
+    lastMessageText: string;
+    lastMessageAtMs: number;
+    lastSenderRole: 'customer' | 'admin';
+  } | null>(null);
+
+  const seenAdminThreadSignaturesRef = useRef>(new Map());
+  const adminThreadsInitializedRef = useRef<boolean>(false);
+  const lastCustomerNotifSignatureRef = useRef<string>('');
+  const customerThreadInitializedRef = useRef<boolean>(false);
+
+  const [popupData, setPopupData] = useState<MessageNotificationPopupData | null>(null);
+  const [popupVisible, setPopupVisible] = useState<boolean>(false);
+  const popupHideTimerRef = useRef<number | null>(null);
+  const popupClearTimerRef = useRef<number | null>(null);
 
   const [lightboxImages, setLightboxImages] = useState<string[]>([]);
   const [lightboxIndex, setLightboxIndex] = useState(0);
@@ -547,6 +650,62 @@ export function App() {
   const [cameraError, setCameraError] = useState('');
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+
+  const clearPopupTimers = () => {
+    if (popupHideTimerRef.current) {
+      window.clearTimeout(popupHideTimerRef.current);
+      popupHideTimerRef.current = null;
+    }
+    if (popupClearTimerRef.current) {
+      window.clearTimeout(popupClearTimerRef.current);
+      popupClearTimerRef.current = null;
+    }
+  };
+
+  const dismissPopupImmediately = () => {
+    clearPopupTimers();
+    setPopupVisible(false);
+    popupClearTimerRef.current = window.setTimeout(() => {
+      setPopupData(null);
+    }, 320);
+  };
+
+  const triggerMessagePopup = (data: MessageNotificationPopupData) => {
+    if (isChatOpenRef.current) return;
+    if (!notifPrefsRef.current.popupsEnabled) return;
+
+    clearPopupTimers();
+    setPopupData(data);
+    setPopupVisible(false);
+
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        setPopupVisible(true);
+      });
+    });
+
+    popupHideTimerRef.current = window.setTimeout(() => {
+      setPopupVisible(false);
+      popupClearTimerRef.current = window.setTimeout(() => {
+        setPopupData(null);
+      }, 320);
+    }, 3500);
+  };
+
+  const updateNotifPrefs = (patch: Partial<NotificationPrefs>) => {
+    setNotifPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      saveNotifPrefs(next);
+      if (!next.popupsEnabled) {
+        dismissPopupImmediately();
+      }
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    return () => clearPopupTimers();
+  }, []);
 
   const hasAnyOverlayOpen = Boolean(
     pendingCheckout ||
@@ -746,6 +905,13 @@ export function App() {
         setChatThreads([]);
         setChatMessages([]);
         setSelectedChatUserId(null);
+        setCustomerUnreadCount(0);
+        setCustomerThreadMeta(null);
+        adminThreadsInitializedRef.current = false;
+        customerThreadInitializedRef.current = false;
+        seenAdminThreadSignaturesRef.current.clear();
+        lastCustomerNotifSignatureRef.current = '';
+        dismissPopupImmediately();
         setPendingCheckout(null);
         setMpPixSession(null);
         setIsProfileModalOpen(false);
@@ -912,10 +1078,12 @@ export function App() {
     return () => unsubOrders();
   }, [user, isAdmin]);
 
-  // Listener das conversas do chat em tempo real
+  // Listener em tempo real para Admin (todas as threads) ou Cliente (própria thread)
   useEffect(() => {
     if (!user) {
       setChatThreads([]);
+      setCustomerUnreadCount(0);
+      setCustomerThreadMeta(null);
       return;
     }
 
@@ -926,6 +1094,12 @@ export function App() {
         (snapshot) => {
           const list: ChatThread[] = snapshot.docs.map((d) => {
             const data = d.data();
+            const fallbackUnread = data.unreadByAdmin ? 1 : 0;
+            const unreadCountAdmin =
+              typeof data.unreadCountAdmin === 'number'
+                ? Math.max(0, data.unreadCountAdmin)
+                : fallbackUnread;
+
             return {
               userId: d.id,
               customerName: data.customerName ?? 'Cliente',
@@ -934,11 +1108,57 @@ export function App() {
               lastMessageText: data.lastMessageText ?? '',
               lastMessageAtMs: Number(data.lastMessageAtMs ?? 0),
               lastSenderRole: data.lastSenderRole === 'admin' ? 'admin' : 'customer',
-              unreadByAdmin: Boolean(data.unreadByAdmin ?? false),
+              unreadByAdmin: Boolean(data.unreadByAdmin ?? unreadCountAdmin > 0),
+              unreadCountAdmin,
+              unreadCountCustomer: Number(data.unreadCountCustomer ?? 0),
             };
           });
           list.sort((a, b) => b.lastMessageAtMs - a.lastMessageAtMs);
           setChatThreads(list);
+
+          if (!adminThreadsInitializedRef.current) {
+            list.forEach((t) => {
+              seenAdminThreadSignaturesRef.current.set(
+                t.userId,
+                `${t.lastMessageAtMs}:${t.lastMessageText}`
+              );
+            });
+            adminThreadsInitializedRef.current = true;
+            return;
+          }
+
+          list.forEach((t) => {
+            const sig = `${t.lastMessageAtMs}:${t.lastMessageText}`;
+            const prevSig = seenAdminThreadSignaturesRef.current.get(t.userId);
+            seenAdminThreadSignaturesRef.current.set(t.userId, sig);
+
+            if (
+              t.lastSenderRole === 'customer' &&
+              t.lastMessageAtMs > 0 &&
+              prevSig &&
+              prevSig !== sig
+            ) {
+              const isViewingThisThread =
+                isChatOpenRef.current && selectedChatUserIdRef.current === t.userId;
+
+              if (isViewingThisThread) {
+                updateDoc(doc(db, 'chats', t.userId), {
+                  unreadByAdmin: false,
+                  unreadCountAdmin: 0,
+                }).catch(() => {});
+              } else {
+                if (notifPrefsRef.current.soundEnabled) {
+                  playNotificationSound();
+                }
+                triggerMessagePopup({
+                  id: `${t.userId}-${t.lastMessageAtMs}`,
+                  threadUserId: t.userId,
+                  senderName: t.customerName || t.customerUsername || 'Cliente',
+                  previewText: t.lastMessageText,
+                });
+              }
+            }
+          });
         },
         (err) => {
           console.error('Erro ao carregar conversas do chat:', err);
@@ -947,20 +1167,92 @@ export function App() {
       return () => unsubThreads();
     } else {
       setSelectedChatUserId(user.uid);
+      const threadRef = doc(db, 'chats', user.uid);
+      const unsubCustomerThread = onSnapshot(
+        threadRef,
+        (snap) => {
+          if (!snap.exists()) {
+            setCustomerUnreadCount(0);
+            setCustomerThreadMeta(null);
+            customerThreadInitializedRef.current = true;
+            return;
+          }
+
+          const data = snap.data();
+          const lastText = String(data.lastMessageText ?? '');
+          const lastAtMs = Number(data.lastMessageAtMs ?? 0);
+          const lastRole: 'customer' | 'admin' =
+            data.lastSenderRole === 'admin' ? 'admin' : 'customer';
+          const unreadCount = Math.max(0, Number(data.unreadCountCustomer ?? 0));
+
+          setCustomerUnreadCount(unreadCount);
+          setCustomerThreadMeta({
+            lastMessageText: lastText,
+            lastMessageAtMs: lastAtMs,
+            lastSenderRole: lastRole,
+          });
+
+          const sig = `${lastAtMs}:${lastText}`;
+          if (!customerThreadInitializedRef.current) {
+            lastCustomerNotifSignatureRef.current = sig;
+            customerThreadInitializedRef.current = true;
+            return;
+          }
+
+          if (
+            lastRole === 'admin' &&
+            lastAtMs > 0 &&
+            lastCustomerNotifSignatureRef.current !== sig
+          ) {
+            lastCustomerNotifSignatureRef.current = sig;
+
+            if (isChatOpenRef.current) {
+              updateDoc(threadRef, { unreadCountCustomer: 0 }).catch(() => {});
+            } else {
+              if (notifPrefsRef.current.soundEnabled) {
+                playNotificationSound();
+              }
+              triggerMessagePopup({
+                id: `${user.uid}-${lastAtMs}`,
+                threadUserId: user.uid,
+                senderName: 'SR Produções e Eventos',
+                previewText: lastText,
+              });
+            }
+          }
+        },
+        (err) => {
+          console.error('Erro ao monitorar conversa do cliente:', err);
+        }
+      );
+      return () => unsubCustomerThread();
     }
   }, [user, isAdmin]);
 
-  // Listener das mensagens da conversa ativa
+  // Listener das mensagens da conversa ativa + limpeza de não lidas ao abrir/ver
   useEffect(() => {
     if (!user || !isChatModalOpen) {
       setChatMessages([]);
       return;
     }
 
+    dismissPopupImmediately();
+
     const activeThreadId = isAdmin ? selectedChatUserId : user.uid;
     if (!activeThreadId) {
       setChatMessages([]);
       return;
+    }
+
+    if (isAdmin) {
+      updateDoc(doc(db, 'chats', activeThreadId), {
+        unreadByAdmin: false,
+        unreadCountAdmin: 0,
+      }).catch(() => {});
+    } else {
+      updateDoc(doc(db, 'chats', activeThreadId), {
+        unreadCountCustomer: 0,
+      }).catch(() => {});
     }
 
     const msgsRef = collection(db, 'chats', activeThreadId, 'messages');
@@ -984,12 +1276,6 @@ export function App() {
           };
         });
         setChatMessages(parsed);
-
-        if (isAdmin) {
-          updateDoc(doc(db, 'chats', activeThreadId), {
-            unreadByAdmin: false,
-          }).catch(() => {});
-        }
       },
       (err) => {
         console.error('Erro ao carregar mensagens:', err);
@@ -1027,15 +1313,29 @@ export function App() {
     }
   };
 
-  const handleOpenChatModal = () => {
+  const handleOpenChatModal = (targetUserId?: string) => {
     if (!user) {
       setToast({ type: 'err', text: 'Faça login para acessar o chat em tempo real.' });
       setIsAuthModalOpen(true);
       return;
     }
+    dismissPopupImmediately();
     setIsMenuDrawerOpen(false);
-    if (!isAdmin) {
+    if (isAdmin) {
+      if (targetUserId) {
+        setSelectedChatUserId(targetUserId);
+      }
+      if (targetUserId) {
+        updateDoc(doc(db, 'chats', targetUserId), {
+          unreadByAdmin: false,
+          unreadCountAdmin: 0,
+        }).catch(() => {});
+      }
+    } else {
       setSelectedChatUserId(user.uid);
+      updateDoc(doc(db, 'chats', user.uid), {
+        unreadCountCustomer: 0,
+      }).catch(() => {});
     }
     setIsChatModalOpen(true);
   };
@@ -1070,6 +1370,9 @@ export function App() {
       const threadRef = doc(db, 'chats', targetThreadUserId);
 
       if (!isAdmin) {
+        const currentThreadSnap = await getDoc(threadRef).catch(() => null);
+        const currentAdminUnread = Number(currentThreadSnap?.data()?.unreadCountAdmin ?? 0);
+
         await setDoc(
           threadRef,
           {
@@ -1081,10 +1384,14 @@ export function App() {
             lastMessageAtMs: nowMs,
             lastSenderRole: 'customer',
             unreadByAdmin: true,
+            unreadCountAdmin: currentAdminUnread + 1,
           },
           { merge: true }
         );
       } else {
+        const currentThreadSnap = await getDoc(threadRef).catch(() => null);
+        const currentCustomerUnread = Number(currentThreadSnap?.data()?.unreadCountCustomer ?? 0);
+
         await setDoc(
           threadRef,
           {
@@ -1093,6 +1400,8 @@ export function App() {
             lastMessageAtMs: nowMs,
             lastSenderRole: 'admin',
             unreadByAdmin: false,
+            unreadCountAdmin: 0,
+            unreadCountCustomer: currentCustomerUnread + 1,
           },
           { merge: true }
         );
@@ -1127,7 +1436,7 @@ export function App() {
           return {
             uid: d.id,
             username: data.username ?? '',
-            usernameLower: data.usernameLower ?? '',
+            usernameLower: data.usernameLower ?? normalizeUsername(data.username ?? ''),
             firstName: data.firstName ?? '',
             lastName: data.lastName ?? '',
             phone: data.phone ?? '',
@@ -1722,7 +2031,20 @@ export function App() {
   const activeOrders = orders.filter((o) => !o.finalized);
   const finalizedOrders = orders.filter((o) => Boolean(o.finalized));
   const unseenAdminOrdersCount = isAdmin ? activeOrders.filter((o) => !o.adminSeen).length : 0;
-  const unreadAdminChatsCount = isAdmin ? chatThreads.filter((t) => Boolean(t.unreadByAdmin)).length : 0;
+
+  const adminTotalUnreadChatCount = isAdmin
+    ? chatThreads.reduce((acc, t) => {
+        const count =
+          typeof t.unreadCountAdmin === 'number'
+            ? t.unreadCountAdmin
+            : t.unreadByAdmin
+            ? 1
+            : 0;
+        return acc + count;
+      }, 0)
+    : 0;
+
+  const totalUnreadChatCount = isAdmin ? adminTotalUnreadChatCount : customerUnreadCount;
 
   const displayedOrders = isAdmin
     ? adminOrdersTab === 'ativos'
@@ -2642,6 +2964,7 @@ export function App() {
     savePersistedPixSession(null);
     setPendingCheckout(null);
     setMpPixSession(null);
+    dismissPopupImmediately();
     setIsMenuDrawerOpen(false);
     setIsProfileModalOpen(false);
     await signOut(auth);
@@ -2947,7 +3270,7 @@ export function App() {
               className="relative p-1.5 hover:opacity-85 transition-opacity cursor-pointer"
             >
               <Menu className="w-7 h-7 text-purple-400" />
-              {user && isAdmin && (unseenAdminOrdersCount > 0 || unreadAdminChatsCount > 0) && (
+              {user && ((isAdmin && unseenAdminOrdersCount > 0) || totalUnreadChatCount > 0) && (
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#0A090E] absolute top-1 right-1" />
               )}
             </button>
@@ -3093,9 +3416,9 @@ export function App() {
 
                   <button
                     type="button"
-                    onClick={handleOpenChatModal}
+                    onClick={() => handleOpenChatModal()}
                     className={`w-full px-4 py-3 rounded-2xl border text-xs font-semibold flex items-center justify-between transition-all cursor-pointer ${
-                      isAdmin && unreadAdminChatsCount > 0
+                      totalUnreadChatCount > 0
                         ? 'bg-purple-500/20 text-purple-200 border-purple-400/45 hover:bg-purple-500/30'
                         : isDark
                         ? 'bg-[#1C1926] text-zinc-100 border-white/10 hover:bg-[#252132]'
@@ -3111,9 +3434,9 @@ export function App() {
                       </span>
                     </span>
                     <span className="flex items-center gap-1.5">
-                      {isAdmin && unreadAdminChatsCount > 0 && (
+                      {totalUnreadChatCount > 0 && (
                         <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-pink-500 text-white">
-                          {unreadAdminChatsCount}
+                          {totalUnreadChatCount}
                         </span>
                       )}
                       <ChevronRight className="w-4 h-4 opacity-50" />
@@ -3145,6 +3468,74 @@ export function App() {
                   )}
                 </>
               )}
+            </div>
+
+            <div className="space-y-2">
+              <p className="text-[11px] font-bold uppercase tracking-wider opacity-60 px-1">
+                Som e Notificações
+              </p>
+
+              <button
+                type="button"
+                onClick={() => updateNotifPrefs({ popupsEnabled: !notifPrefs.popupsEnabled })}
+                className={`w-full px-4 py-3 rounded-2xl border text-xs font-semibold flex items-center justify-between transition-all cursor-pointer ${
+                  isDark
+                    ? 'bg-[#1C1926] text-zinc-100 border-white/10 hover:bg-[#252132]'
+                    : 'bg-white text-purple-950 border-purple-100 hover:bg-purple-50'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  {notifPrefs.popupsEnabled ? (
+                    <Bell className="w-4 h-4 text-purple-400" />
+                  ) : (
+                    <BellOff className="w-4 h-4 text-zinc-400" />
+                  )}
+                  <span>Pop-ups de mensagem</span>
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                    notifPrefs.popupsEnabled
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-zinc-500/20 text-zinc-400 border border-white/10'
+                  }`}
+                >
+                  {notifPrefs.popupsEnabled ? 'Ligado' : 'Desligado'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const nextSound = !notifPrefs.soundEnabled;
+                  updateNotifPrefs({ soundEnabled: nextSound });
+                  if (nextSound) {
+                    playNotificationSound();
+                  }
+                }}
+                className={`w-full px-4 py-3 rounded-2xl border text-xs font-semibold flex items-center justify-between transition-all cursor-pointer ${
+                  isDark
+                    ? 'bg-[#1C1926] text-zinc-100 border-white/10 hover:bg-[#252132]'
+                    : 'bg-white text-purple-950 border-purple-100 hover:bg-purple-50'
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  {notifPrefs.soundEnabled ? (
+                    <Volume2 className="w-4 h-4 text-pink-400" />
+                  ) : (
+                    <VolumeX className="w-4 h-4 text-zinc-400" />
+                  )}
+                  <span>Som das mensagens</span>
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                    notifPrefs.soundEnabled
+                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                      : 'bg-zinc-500/20 text-zinc-400 border border-white/10'
+                  }`}
+                >
+                  {notifPrefs.soundEnabled ? 'Ligado' : 'Desligado'}
+                </span>
+              </button>
             </div>
 
             <div className="space-y-2">
@@ -4320,7 +4711,7 @@ export function App() {
                   <select
                     value={manualPaymentMethod}
                     onChange={(e) => setManualPaymentMethod(e.target.value as PaymentMethod)}
-                    className={`w-full px-3 py-2.5 rounded-2xl border focus:outline-none ${
+                    className={`w-full px-3.5 py-2.5 rounded-2xl border focus:outline-none ${
                       isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100' : 'border-purple-100 bg-purple-50/40'
                     }`}
                   >
@@ -4402,11 +4793,25 @@ export function App() {
                         const isSelected = selectedChatUserId === thread.userId;
                         const label =
                           thread.customerName || thread.customerUsername || 'Cliente';
+                        const threadUnread =
+                          typeof thread.unreadCountAdmin === 'number'
+                            ? thread.unreadCountAdmin
+                            : thread.unreadByAdmin
+                            ? 1
+                            : 0;
 
                         return (
                           <div
                             key={thread.userId}
-                            onClick={() => setSelectedChatUserId(thread.userId)}
+                            onClick={() => {
+                              setSelectedChatUserId(thread.userId);
+                              if (threadUnread > 0) {
+                                updateDoc(doc(db, 'chats', thread.userId), {
+                                  unreadByAdmin: false,
+                                  unreadCountAdmin: 0,
+                                }).catch(() => {});
+                              }
+                            }}
                             className={`p-2.5 rounded-2xl border flex items-center gap-3 transition-all cursor-pointer ${
                               isSelected
                                 ? isDark
@@ -4455,8 +4860,10 @@ export function App() {
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center justify-between gap-1">
                                 <span className="text-xs font-bold truncate">{label}</span>
-                                {thread.unreadByAdmin && (
-                                  <span className="w-2 h-2 rounded-full bg-pink-500 shrink-0" />
+                                {threadUnread > 0 && (
+                                  <span className="min-w-5 h-5 px-1.5 rounded-full bg-pink-500 text-white text-[10px] font-bold flex items-center justify-center shrink-0">
+                                    {threadUnread}
+                                  </span>
                                 )}
                               </div>
                               <p className="text-[11px] opacity-65 truncate">
@@ -5662,7 +6069,7 @@ export function App() {
                                   : 'border-purple-500 bg-purple-50 text-purple-700'
                                 : isDark
                                 ? 'border-white/10 text-zinc-400 hover:border-purple-400/40'
-                                : 'border-gray-200 text-gray-600 hover:border-purple-200'
+                                : 'border-purple-100 text-gray-600 hover:border-purple-200'
                             }`}
                           >
                             {opt}
@@ -5672,74 +6079,67 @@ export function App() {
                     </div>
 
                     <div className="mb-3">
-                      <label className={`flex items-center gap-1 text-xs font-semibold mb-1 ${isDark ? 'text-zinc-300' : 'text-gray-700'}`}>
-                        <Calendar className="w-3.5 h-3.5 text-purple-400" /> Data do evento:
+                      <label className={`block text-xs font-semibold mb-1 flex items-center gap-1 ${isDark ? 'text-zinc-300' : 'text-gray-700'}`}>
+                        <Calendar className="w-3.5 h-3.5 text-purple-400" /> Data do evento (opcional):
                       </label>
                       <input
                         type="date"
                         value={eventDate}
                         onChange={(e) => setEventDate(e.target.value)}
-                        className={`w-full px-3.5 py-2 rounded-2xl border text-xs focus:outline-none ${
+                        className={`w-full px-3 py-2 rounded-xl border text-xs focus:outline-none ${
                           isDark
-                            ? 'border-white/10 bg-[#1C1926] text-zinc-100 scheme-dark'
-                            : 'border-purple-100 bg-purple-50/40 text-gray-800'
+                            ? 'border-white/10 bg-[#1C1926] text-zinc-100 focus:border-purple-400 scheme-dark'
+                            : 'border-purple-100 bg-purple-50/40 text-gray-800 focus:border-purple-400'
                         }`}
                       />
                     </div>
 
                     <div className="mb-4">
                       <label className={`block text-xs font-semibold mb-1 ${isDark ? 'text-zinc-300' : 'text-gray-700'}`}>
-                        Tema, Nome e Idade para personalizar:
+                        Tema, Nome e Idade (opcional):
                       </label>
-                      <textarea
-                        rows={3}
+                      <input
+                        type="text"
+                        placeholder="Ex: Tema Jardim, Nome: Sofia, 3 anos"
                         value={customDetails}
                         onChange={(e) => setCustomDetails(e.target.value)}
-                        placeholder="Ex: Tema Jardim Encantado, Nome: Sofia, Idade: 3 anos..."
-                        className={`w-full px-3.5 py-2 rounded-2xl border text-xs focus:outline-none ${
+                        className={`w-full px-3 py-2 rounded-xl border text-xs focus:outline-none ${
                           isDark
-                            ? 'border-white/10 bg-[#1C1926] text-zinc-100 placeholder-zinc-500'
-                            : 'border-purple-100 bg-purple-50/40 text-gray-800 placeholder-gray-400'
+                            ? 'border-white/10 bg-[#1C1926] text-zinc-100 placeholder-zinc-500 focus:border-purple-400'
+                            : 'border-purple-100 bg-purple-50/40 text-gray-800 placeholder-gray-400 focus:border-purple-400'
                         }`}
                       />
                     </div>
                   </div>
 
-                  <div className="space-y-2">
-                    <button
-                      type="button"
-                      onClick={handleAddToCart}
-                      className={`w-full py-2.5 px-4 rounded-full border font-semibold text-xs flex items-center justify-center gap-2 transition-colors cursor-pointer ${
-                        isDark
-                          ? 'border-purple-400/50 text-purple-200 hover:bg-purple-500/10'
-                          : 'border-purple-300 text-purple-800 hover:bg-purple-50'
-                      }`}
-                    >
-                      <ShoppingCart className="w-4 h-4" />
-                      Adicionar ao Carrinho
-                    </button>
-
+                  <div className="space-y-2 pt-2">
                     <button
                       type="button"
                       onClick={handleBuyNowFromModal}
-                      className={`w-full py-3 px-4 rounded-full bg-sr-gradient text-white font-semibold text-sm flex items-center justify-center gap-2 hover:opacity-95 transition-opacity cursor-pointer ${
-                        isDark ? 'shadow-lg shadow-purple-950/60' : 'shadow-lg shadow-purple-200'
-                      }`}
+                      className="w-full bg-sr-gradient text-white py-3 rounded-full font-semibold text-sm flex items-center justify-center gap-2 shadow-lg hover:opacity-95 transition-opacity cursor-pointer"
                     >
                       <Zap className="w-4 h-4" />
-                      Comprar agora
+                      <span>Comprar Agora</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleAddToCart}
+                      className={`w-full py-2.5 rounded-full font-semibold text-xs flex items-center justify-center gap-2 border transition-colors cursor-pointer ${
+                        isDark
+                          ? 'bg-[#1C1926] text-purple-200 border-purple-400/35 hover:bg-purple-500/15'
+                          : 'bg-purple-50 text-purple-800 border-purple-200 hover:bg-purple-100'
+                      }`}
+                    >
+                      <ShoppingCart className="w-4 h-4" />
+                      <span>Adicionar ao Carrinho</span>
                     </button>
                   </div>
                 </div>
               </div>
 
-              <div
-                className={`p-6 border-t space-y-4 ${
-                  isDark ? 'border-white/10 bg-[#110F18]' : 'border-purple-100 bg-purple-50/30'
-                }`}
-              >
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-bold flex items-center gap-1.5">
+              <div className={`p-6 border-t ${isDark ? 'border-white/10 bg-[#110F18]' : 'border-purple-100 bg-purple-50/30'}`}>
+                <div className="flex items-center justify-between mb-4">
+                  <h3 className="font-bold text-base flex items-center gap-2">
                     <Star className="w-4 h-4 text-amber-400 fill-amber-400" />
                     <span>Avaliações e Comentários ({productReviews.length})</span>
                   </h3>
@@ -5748,300 +6148,293 @@ export function App() {
                   </span>
                 </div>
 
-                {user ? (
-                  !userExistingReview || editingReviewId ? (
-                    <form onSubmit={handleSaveReview} className="space-y-2.5 text-xs">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1">
-                          <span className="opacity-80 mr-1.5 font-medium">Sua nota:</span>
-                          {[1, 2, 3, 4, 5].map((starVal) => (
-                            <button
-                              key={starVal}
-                              type="button"
-                              onClick={() => setReviewRating(starVal)}
-                              aria-label={`Avaliar com ${starVal} estrela${starVal > 1 ? 's' : ''}`}
-                              className="p-0.5 cursor-pointer"
-                            >
-                              <Star
-                                className={`w-5 h-5 ${
-                                  starVal <= reviewRating
-                                    ? 'text-amber-400 fill-amber-400'
-                                    : isDark
-                                    ? 'text-zinc-600'
-                                    : 'text-gray-300'
-                                }`}
-                              />
-                            </button>
-                          ))}
-                        </div>
-
-                        {editingReviewId && (
-                          <button
-                            type="button"
-                            onClick={cancelEditingOwnReview}
-                            className="text-purple-400 hover:underline cursor-pointer"
-                          >
-                            Cancelar edição
-                          </button>
-                        )}
-                      </div>
-
-                      <div className="flex gap-2">
-                        <input
-                          type="text"
-                          value={reviewComment}
-                          onChange={(e) => setReviewComment(e.target.value)}
-                          placeholder={
-                            editingReviewId
-                              ? 'Edite seu comentário...'
-                              : 'Escreva seu único comentário neste produto...'
-                          }
-                          className={`flex-1 px-3.5 py-2.5 rounded-2xl border text-xs focus:outline-none ${
-                            isDark
-                              ? 'bg-[#1C1926] border-white/10 text-zinc-100 placeholder-zinc-500'
-                              : 'bg-white border-purple-200 text-gray-800 placeholder-gray-400'
-                          }`}
-                        />
-                        <button
-                          type="submit"
-                          disabled={submittingReview}
-                          className="px-4 py-2.5 rounded-2xl bg-sr-gradient text-white font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer disabled:opacity-60"
-                        >
-                          <Send className="w-3.5 h-3.5" />
-                          <span>
-                            {submittingReview
-                              ? 'Salvando...'
-                              : editingReviewId
-                              ? 'Salvar edição'
-                              : 'Comentar'}
-                          </span>
-                        </button>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                        <input
-                          ref={reviewGalleryInputRef}
-                          type="file"
-                          accept="image/*"
-                          multiple
-                          onChange={handleReviewGallerySelected}
-                          className="hidden"
-                        />
-                        <input
-                          ref={reviewVideoInputRef}
-                          type="file"
-                          accept="video/*"
-                          onChange={handleReviewVideoSelected}
-                          className="hidden"
-                        />
-                        <input
-                          ref={reviewMobileCameraInputRef}
-                          type="file"
-                          accept="image/*"
-                          capture="environment"
-                          onChange={handleReviewGallerySelected}
-                          className="hidden"
-                        />
-
-                        <button
-                          type="button"
-                          onClick={() => reviewGalleryInputRef.current?.click()}
-                          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[11px] font-semibold cursor-pointer ${
-                            isDark
-                              ? 'border-purple-400/35 bg-purple-500/15 text-purple-200 hover:bg-purple-500/25'
-                              : 'border-purple-200 bg-white text-purple-900 hover:bg-purple-50'
-                          }`}
-                        >
-                          <ImagePlus className="w-3.5 h-3.5" />
-                          <span>+ Galeria</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={handleOpenReviewCamera}
-                          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[11px] font-semibold cursor-pointer ${
-                            isDark
-                              ? 'border-pink-400/35 bg-pink-500/15 text-pink-200 hover:bg-pink-500/25'
-                              : 'border-pink-200 bg-white text-pink-900 hover:bg-purple-50'
-                          }`}
-                        >
-                          <Camera className="w-3.5 h-3.5" />
-                          <span>+ Câmera</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => reviewVideoInputRef.current?.click()}
-                          className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-[11px] font-semibold cursor-pointer ${
-                            isDark
-                              ? 'border-indigo-400/35 bg-indigo-500/15 text-indigo-200 hover:bg-indigo-500/25'
-                              : 'border-indigo-200 bg-white text-indigo-900 hover:bg-purple-50'
-                          }`}
-                        >
-                          <Video className="w-3.5 h-3.5" />
-                          <span>+ Vídeo</span>
-                        </button>
-                      </div>
-
-                      {isReviewCameraOpen && (
-                        <div className="p-3 rounded-2xl border border-purple-500/30 bg-black/50 space-y-2">
-                          <video
-                            ref={reviewVideoRef}
-                            playsInline
-                            muted
-                            className="w-full max-h-52 rounded-xl object-cover bg-black"
-                          />
-                          <div className="flex items-center justify-end gap-2">
-                            <button
-                              type="button"
-                              onClick={stopReviewCameraStream}
-                              className="px-3 py-1.5 rounded-full text-[11px] font-semibold border border-white/15 text-zinc-300 hover:bg-white/10 cursor-pointer"
-                            >
-                              Cancelar
-                            </button>
-                            <button
-                              type="button"
-                              onClick={handleCaptureReviewPhoto}
-                              className="flex items-center gap-1 px-3.5 py-1.5 rounded-full text-[11px] font-semibold bg-sr-gradient text-white cursor-pointer"
-                            >
-                              <Camera className="w-3.5 h-3.5" />
-                              <span>Tirar Foto</span>
-                            </button>
-                          </div>
-                        </div>
-                      )}
-
-                      {reviewMedia.length > 0 && (
-                        <div className="flex flex-wrap gap-2 pt-1">
-                          {reviewMedia.map((m, idx) => (
-                            <div
-                              key={idx}
-                              className="relative w-16 h-16 rounded-xl overflow-hidden border border-purple-500/30 bg-black"
-                            >
-                              {m.type === 'video' ? (
-                                <video
-                                  src={m.url}
-                                  muted
-                                  className="w-full h-full object-cover"
-                                />
-                              ) : (
-                                <img
-                                  src={m.url}
-                                  alt={`Anexo ${idx + 1}`}
-                                  onClick={() => openLightbox(reviewPhotoUrls, 0, 'Anexo do Comentário')}
-                                  className="w-full h-full object-cover cursor-zoom-in"
-                                />
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveReviewMedia(idx)}
-                                className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-rose-600 text-white flex items-center justify-center cursor-pointer"
-                              >
-                                <X className="w-3 h-3" />
-                              </button>
-                            </div>
-                          ))}
-                        </div>
-                      )}
-                    </form>
-                  ) : (
-                    <div
-                      className={`p-3 rounded-2xl border flex items-center justify-between gap-2 text-xs ${
-                        isDark
-                          ? 'bg-[#1C1926] border-white/10 text-zinc-300'
-                          : 'bg-white border-purple-100 text-gray-700'
-                      }`}
-                    >
-                      <span>Você já enviou seu comentário neste produto (1 por usuário).</span>
-                      <button
-                        type="button"
-                        onClick={() => startEditingOwnReview(userExistingReview)}
-                        className="px-3 py-1.5 rounded-full bg-sr-gradient text-white font-semibold shrink-0 cursor-pointer"
-                      >
-                        Editar comentário
-                      </button>
-                    </div>
-                  )
-                ) : (
+                {!user ? (
                   <div
-                    className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 text-xs ${
-                      isDark
-                        ? 'bg-[#1C1926] border-white/10 text-zinc-300'
-                        : 'bg-white border-purple-100 text-gray-700'
+                    className={`p-4 rounded-2xl border mb-5 flex items-center justify-between gap-3 text-xs ${
+                      isDark ? 'bg-[#1C1926] border-white/10' : 'bg-white border-purple-100'
                     }`}
                   >
-                    <span>Apenas usuários com conta podem avaliar e comentar.</span>
+                    <span className="opacity-80">Entre na sua conta para avaliar e comentar este produto.</span>
                     <button
                       type="button"
                       onClick={() => {
                         setSelectedProduct(null);
-                        resetAuthFields();
                         setIsAuthModalOpen(true);
                       }}
-                      className="px-3.5 py-1.5 rounded-full bg-sr-gradient text-white font-semibold shrink-0 cursor-pointer"
+                      className="px-4 py-2 rounded-full bg-sr-gradient text-white font-semibold shrink-0 cursor-pointer"
                     >
-                      Entrar / Criar conta
+                      Entrar
                     </button>
                   </div>
+                ) : userExistingReview && !editingReviewId ? (
+                  <div
+                    className={`p-4 rounded-2xl border mb-5 flex items-center justify-between gap-3 text-xs ${
+                      isDark ? 'bg-[#1C1926] border-white/10' : 'bg-white border-purple-100'
+                    }`}
+                  >
+                    <span className="opacity-85">
+                      Você já enviou um comentário neste produto. Você pode editá-lo abaixo.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => startEditingOwnReview(userExistingReview)}
+                      className="px-3.5 py-2 rounded-full bg-sr-gradient text-white font-semibold shrink-0 cursor-pointer"
+                    >
+                      Editar meu comentário
+                    </button>
+                  </div>
+                ) : (
+                  <form
+                    onSubmit={handleSaveReview}
+                    className={`p-4 rounded-2xl border mb-5 space-y-3 text-xs ${
+                      isDark ? 'bg-[#1C1926] border-white/10' : 'bg-white border-purple-100'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold">
+                        {editingReviewId ? 'Editar seu comentário' : 'Deixe sua avaliação'}
+                      </span>
+                      {editingReviewId && (
+                        <button
+                          type="button"
+                          onClick={cancelEditingOwnReview}
+                          className="text-rose-400 hover:underline cursor-pointer"
+                        >
+                          Cancelar edição
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <span className="opacity-75 mr-1">Nota:</span>
+                      {[1, 2, 3, 4, 5].map((starVal) => (
+                        <button
+                          key={starVal}
+                          type="button"
+                          onClick={() => setReviewRating(starVal)}
+                          aria-label={`Avaliar com ${starVal} estrelas`}
+                          className="p-0.5 cursor-pointer transition-transform hover:scale-110"
+                        >
+                          <Star
+                            className={`w-5 h-5 ${
+                              starVal <= reviewRating
+                                ? 'text-amber-400 fill-amber-400'
+                                : isDark
+                                ? 'text-zinc-600'
+                                : 'text-gray-300'
+                            }`}
+                          />
+                        </button>
+                      ))}
+                    </div>
+
+                    <textarea
+                      rows={3}
+                      value={reviewComment}
+                      onChange={(e) => setReviewComment(e.target.value)}
+                      placeholder="Conte como foi sua experiência com o produto..."
+                      className={`w-full px-3.5 py-2.5 rounded-2xl border text-xs focus:outline-none ${
+                        isDark
+                          ? 'bg-[#14121B] border-white/10 text-zinc-100 placeholder-zinc-500'
+                          : 'bg-purple-50/40 border-purple-100 text-gray-800 placeholder-gray-400'
+                      }`}
+                    />
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        ref={reviewGalleryInputRef}
+                        type="file"
+                        accept="image/*"
+                        multiple
+                        onChange={handleReviewGallerySelected}
+                        className="hidden"
+                      />
+                      <input
+                        ref={reviewVideoInputRef}
+                        type="file"
+                        accept="video/*"
+                        onChange={handleReviewVideoSelected}
+                        className="hidden"
+                      />
+                      <input
+                        ref={reviewMobileCameraInputRef}
+                        type="file"
+                        accept="image/*"
+                        capture="environment"
+                        onChange={handleReviewGallerySelected}
+                        className="hidden"
+                      />
+
+                      <button
+                        type="button"
+                        onClick={() => reviewGalleryInputRef.current?.click()}
+                        className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border font-semibold cursor-pointer ${
+                          isDark
+                            ? 'border-purple-400/40 bg-purple-500/15 text-purple-200 hover:bg-purple-500/25'
+                            : 'border-purple-200 bg-purple-50 text-purple-800 hover:bg-purple-100'
+                        }`}
+                      >
+                        <ImagePlus className="w-3.5 h-3.5" />
+                        <span>+ Foto</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleOpenReviewCamera}
+                        className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border font-semibold cursor-pointer ${
+                          isDark
+                            ? 'border-pink-400/40 bg-pink-500/15 text-pink-200 hover:bg-pink-500/25'
+                            : 'border-pink-200 bg-pink-50 text-pink-800 hover:bg-pink-100'
+                        }`}
+                      >
+                        <Camera className="w-3.5 h-3.5" />
+                        <span>+ Câmera</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => reviewVideoInputRef.current?.click()}
+                        className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border font-semibold cursor-pointer ${
+                          isDark
+                            ? 'border-sky-400/40 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25'
+                            : 'border-sky-200 bg-sky-50 text-sky-800 hover:bg-sky-100'
+                        }`}
+                      >
+                        <Video className="w-3.5 h-3.5" />
+                        <span>+ Vídeo</span>
+                      </button>
+                    </div>
+
+                    {isReviewCameraOpen && (
+                      <div className="p-3 rounded-2xl border border-purple-500/30 bg-black/50 space-y-2">
+                        <video
+                          ref={reviewVideoRef}
+                          playsInline
+                          muted
+                          className="w-full max-h-52 rounded-xl object-cover bg-black"
+                        />
+                        <div className="flex justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={stopReviewCameraStream}
+                            className="px-3 py-1.5 rounded-full border border-white/15 text-zinc-300 cursor-pointer"
+                          >
+                            Cancelar
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleCaptureReviewPhoto}
+                            className="px-3.5 py-1.5 rounded-full bg-sr-gradient text-white font-semibold cursor-pointer"
+                          >
+                            Capturar
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {reviewMedia.length > 0 && (
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        {reviewMedia.map((m, idx) => (
+                          <div
+                            key={idx}
+                            className="relative w-16 h-16 rounded-xl overflow-hidden border border-purple-500/30"
+                          >
+                            {m.type === 'image' ? (
+                              <img
+                                src={m.url}
+                                alt={`Anexo ${idx + 1}`}
+                                onClick={() => {
+                                  const photoIdx = reviewPhotoUrls.indexOf(m.url);
+                                  openLightbox(
+                                    reviewPhotoUrls,
+                                    photoIdx >= 0 ? photoIdx : 0,
+                                    `Foto da avaliação - ${selectedProduct.name}`
+                                  );
+                                }}
+                                className="w-full h-full object-cover cursor-zoom-in"
+                              />
+                            ) : (
+                              <video
+                                src={m.url}
+                                className="w-full h-full object-cover"
+                                muted
+                              />
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveReviewMedia(idx)}
+                              className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-rose-600 text-white flex items-center justify-center cursor-pointer"
+                            >
+                              <X className="w-3 h-3" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    <button
+                      type="submit"
+                      disabled={submittingReview}
+                      className="px-5 py-2.5 rounded-full bg-sr-gradient text-white font-semibold text-xs cursor-pointer disabled:opacity-60"
+                    >
+                      {submittingReview
+                        ? 'Enviando...'
+                        : editingReviewId
+                        ? 'Salvar alterações'
+                        : 'Publicar comentário'}
+                    </button>
+                  </form>
                 )}
 
                 {productReviews.length === 0 ? (
-                  <p className="text-xs opacity-65 py-2">
-                    Ainda não há comentários para este produto.
+                  <p className="text-xs opacity-70 text-center py-4">
+                    Ainda não há comentários neste produto. Seja o primeiro a avaliar!
                   </p>
                 ) : (
-                  <div className="space-y-2.5 max-h-64 overflow-y-auto pr-1">
+                  <div className="space-y-3">
                     {productReviews.map((rev) => {
-                      const isAuthor = Boolean(user && rev.userId === user.uid);
-                      const revPhotos = (rev.media || []).filter((m) => m.type === 'image').map((m) => m.url);
+                      const isOwn = Boolean(user && rev.userId === user.uid);
+                      const revDate = rev.createdAtMs
+                        ? new Date(rev.createdAtMs).toLocaleDateString('pt-BR')
+                        : '';
+                      const revPhotos = rev.media.filter((m) => m.type === 'image').map((m) => m.url);
 
                       return (
                         <div
                           key={rev.id}
-                          className={`p-3 rounded-2xl border text-xs space-y-2 ${
-                            isDark
-                              ? 'bg-[#1C1926] border-white/10'
-                              : 'bg-white border-purple-100'
+                          className={`p-4 rounded-2xl border space-y-2 text-xs ${
+                            isDark ? 'bg-[#1C1926] border-white/10' : 'bg-white border-purple-100'
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="font-bold">{rev.authorLabel}</span>
-                            <div className="flex items-center gap-2">
-                              <span className="flex items-center gap-0.5 text-amber-400">
-                                {[1, 2, 3, 4, 5].map((s) => (
-                                  <Star
-                                    key={s}
-                                    className={`w-3 h-3 ${
-                                      s <= rev.rating
-                                        ? 'fill-amber-400 text-amber-400'
-                                        : isDark
-                                        ? 'text-zinc-600'
-                                        : 'text-gray-300'
-                                    }`}
-                                  />
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-bold">{rev.authorLabel}</span>
+                              <span className="inline-flex items-center gap-0.5 text-amber-400">
+                                {Array.from({ length: rev.rating }).map((_, i) => (
+                                  <Star key={i} className="w-3.5 h-3.5 fill-amber-400" />
                                 ))}
                               </span>
+                              {revDate && <span className="text-[11px] opacity-60">{revDate}</span>}
+                            </div>
 
-                              {isAuthor && editingReviewId !== rev.id && (
+                            <div className="flex items-center gap-2">
+                              {isOwn && editingReviewId !== rev.id && (
                                 <button
                                   type="button"
                                   onClick={() => startEditingOwnReview(rev)}
-                                  className="text-[11px] text-purple-400 hover:underline flex items-center gap-0.5 cursor-pointer"
+                                  className="text-[11px] font-semibold text-purple-400 hover:underline flex items-center gap-1 cursor-pointer"
                                 >
                                   <Pencil className="w-3 h-3" />
                                   <span>Editar</span>
                                 </button>
                               )}
-
                               {isAdmin && (
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    setReplyingReviewId((prev) =>
-                                      prev === rev.id ? null : rev.id
-                                    )
+                                    setReplyingReviewId((prev) => (prev === rev.id ? null : rev.id))
                                   }
-                                  className="text-[11px] text-pink-400 hover:underline flex items-center gap-0.5 cursor-pointer"
+                                  className="text-[11px] font-semibold text-pink-400 hover:underline flex items-center gap-1 cursor-pointer"
                                 >
                                   <CornerDownRight className="w-3 h-3" />
                                   <span>{rev.adminReply ? 'Editar resposta' : 'Responder'}</span>
@@ -6054,54 +6447,53 @@ export function App() {
                             <p className="leading-relaxed opacity-90">{rev.comment}</p>
                           )}
 
-                          {rev.media && rev.media.length > 0 && (
-                            <div className="flex flex-wrap gap-2 pt-0.5">
+                          {rev.media.length > 0 && (
+                            <div className="flex flex-wrap gap-2 pt-1">
                               {rev.media.map((m, idx) =>
-                                m.type === 'video' ? (
-                                  <video
-                                    key={idx}
-                                    src={m.url}
-                                    controls
-                                    className="w-36 h-24 rounded-xl object-cover bg-black border border-white/10"
-                                  />
-                                ) : (
+                                m.type === 'image' ? (
                                   <img
                                     key={idx}
                                     src={m.url}
                                     alt={`Mídia de ${rev.authorLabel}`}
-                                    onClick={() =>
+                                    onClick={() => {
+                                      const photoIdx = revPhotos.indexOf(m.url);
                                       openLightbox(
-                                        revPhotos.length > 0 ? revPhotos : [m.url],
-                                        Math.max(0, revPhotos.indexOf(m.url)),
-                                        `Foto de ${rev.authorLabel}`
-                                      )
-                                    }
-                                    className="w-20 h-20 rounded-xl object-cover cursor-zoom-in border border-white/10 hover:scale-105 transition-transform"
+                                        revPhotos,
+                                        photoIdx >= 0 ? photoIdx : 0,
+                                        `Avaliação de ${rev.authorLabel}`
+                                      );
+                                    }}
+                                    className="w-20 h-20 rounded-xl object-cover border border-purple-500/20 cursor-zoom-in hover:opacity-90"
+                                  />
+                                ) : (
+                                  <video
+                                    key={idx}
+                                    src={m.url}
+                                    controls
+                                    className="w-40 max-h-28 rounded-xl border border-purple-500/20 bg-black"
                                   />
                                 )
                               )}
                             </div>
                           )}
 
-                          {rev.adminReply && (
+                          {rev.adminReply && replyingReviewId !== rev.id && (
                             <div
-                              className={`mt-2 p-2.5 rounded-xl border-l-2 border-purple-500 text-xs ${
-                                isDark
-                                  ? 'bg-[#14121B] text-purple-100'
-                                  : 'bg-purple-50 text-purple-950'
+                              className={`mt-2 p-3 rounded-xl border-l-2 border-pink-500 ${
+                                isDark ? 'bg-[#14121B] text-zinc-200' : 'bg-purple-50/70 text-gray-800'
                               }`}
                             >
-                              <p className="text-[11px] font-bold text-purple-400 mb-0.5">
+                              <p className="text-[11px] font-bold text-pink-400 mb-0.5">
                                 Resposta de SR Produções e Eventos
                               </p>
-                              <p className="leading-relaxed">{rev.adminReply}</p>
+                              <p className="text-xs leading-relaxed">{rev.adminReply}</p>
                             </div>
                           )}
 
                           {isAdmin && replyingReviewId === rev.id && (
-                            <div className="pt-2 flex flex-col sm:flex-row gap-2">
-                              <input
-                                type="text"
+                            <div className="pt-2 space-y-2">
+                              <textarea
+                                rows={2}
                                 value={replyDrafts[rev.id] ?? ''}
                                 onChange={(e) =>
                                   setReplyDrafts((prev) => ({
@@ -6110,20 +6502,29 @@ export function App() {
                                   }))
                                 }
                                 placeholder="Escreva a resposta oficial da loja..."
-                                className={`flex-1 px-3 py-2 rounded-xl border text-xs focus:outline-none ${
+                                className={`w-full px-3 py-2 rounded-xl border text-xs focus:outline-none ${
                                   isDark
                                     ? 'bg-[#14121B] border-white/15 text-zinc-100'
-                                    : 'bg-purple-50/40 border-purple-200 text-gray-800'
+                                    : 'bg-purple-50/50 border-purple-200 text-gray-800'
                                 }`}
                               />
-                              <button
-                                type="button"
-                                disabled={savingReplyId === rev.id}
-                                onClick={() => handleSaveAdminReply(rev.id)}
-                                className="px-3.5 py-2 rounded-xl bg-sr-gradient text-white font-semibold text-xs shrink-0 cursor-pointer disabled:opacity-60"
-                              >
-                                {savingReplyId === rev.id ? 'Salvando...' : 'Salvar resposta'}
-                              </button>
+                              <div className="flex justify-end gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setReplyingReviewId(null)}
+                                  className="px-3 py-1.5 rounded-full border border-white/15 text-[11px] cursor-pointer"
+                                >
+                                  Cancelar
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={savingReplyId === rev.id}
+                                  onClick={() => handleSaveAdminReply(rev.id)}
+                                  className="px-3.5 py-1.5 rounded-full bg-sr-gradient text-white text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+                                >
+                                  {savingReplyId === rev.id ? 'Salvando...' : 'Salvar resposta'}
+                                </button>
+                              </div>
                             </div>
                           )}
                         </div>
@@ -6141,34 +6542,39 @@ export function App() {
         <div
           onClick={closeLightbox}
           onWheel={handleZoomWheel}
-          className="fixed inset-0 z-[60] bg-black/92 backdrop-blur-xs flex flex-col items-center justify-center p-4 select-none"
+          className="fixed inset-0 z-[60] bg-black/90 backdrop-blur-xs flex flex-col items-center justify-center p-4 select-none"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-4xl flex items-center justify-between gap-2 text-white mb-3 px-2"
+            className="w-full max-w-4xl flex items-center justify-between gap-2 mb-3 text-white"
           >
             <div className="min-w-0">
-              <p className="text-xs font-semibold truncate">
+              <p className="text-xs sm:text-sm font-semibold truncate">
                 {lightboxTitle || 'Visualização de Foto'}
               </p>
-              <p className="text-[11px] text-zinc-400">
-                Foto {lightboxIndex + 1} de {lightboxImages.length} • Zoom {Math.round(zoomScale * 100)}%
-              </p>
+              {lightboxImages.length > 1 && (
+                <p className="text-[11px] text-zinc-400">
+                  Foto {lightboxIndex + 1} de {lightboxImages.length}
+                </p>
+              )}
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                onClick={() => adjustZoom(-0.5)}
+                onClick={() => adjustZoom(-0.35)}
                 disabled={zoomScale <= 1}
                 title="Diminuir zoom"
                 className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-40 flex items-center justify-center cursor-pointer"
               >
                 <ZoomOut className="w-4 h-4" />
               </button>
+              <span className="text-xs font-semibold px-2 min-w-12 text-center">
+                {Math.round(zoomScale * 100)}%
+              </span>
               <button
                 type="button"
-                onClick={() => adjustZoom(0.5)}
+                onClick={() => adjustZoom(0.35)}
                 disabled={zoomScale >= 4}
                 title="Aumentar zoom"
                 className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-40 flex items-center justify-center cursor-pointer"
@@ -6186,8 +6592,8 @@ export function App() {
               <button
                 type="button"
                 onClick={closeLightbox}
-                title="Fechar visualização"
-                className="w-9 h-9 rounded-full bg-white/15 hover:bg-rose-600 flex items-center justify-center cursor-pointer"
+                aria-label="Fechar ampliação"
+                className="w-9 h-9 rounded-full bg-white/15 hover:bg-rose-600 flex items-center justify-center cursor-pointer ml-1"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -6200,102 +6606,51 @@ export function App() {
             onMouseMove={handleZoomMouseMove}
             onMouseUp={handleZoomMouseUp}
             onMouseLeave={handleZoomMouseUp}
+            onDoubleClick={handleToggleDoubleZoom}
             onTouchStart={handleZoomTouchStart}
             onTouchMove={handleZoomTouchMove}
             onTouchEnd={handleZoomTouchEnd}
-            className="relative flex-1 w-full max-w-4xl flex items-center justify-center overflow-hidden rounded-2xl"
+            className={`relative w-full max-w-4xl h-[72vh] rounded-3xl overflow-hidden bg-black/50 border border-white/10 flex items-center justify-center ${
+              zoomScale > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-zoom-in'
+            }`}
           >
-            {lightboxImages.length > 1 && (
-              <button
-                type="button"
-                onClick={() => handleLightboxStep(-1)}
-                aria-label="Foto anterior"
-                className="absolute left-3 z-10 w-10 h-10 rounded-full bg-black/65 hover:bg-purple-600 text-white flex items-center justify-center cursor-pointer"
-              >
-                <ChevronLeft className="w-5 h-5" />
-              </button>
-            )}
-
             <img
               src={lightboxImages[lightboxIndex]}
               alt={lightboxTitle || 'Foto ampliada'}
-              onDoubleClick={handleToggleDoubleZoom}
               draggable={false}
               style={{
-                transform: `translate(${panOffset.x}px, ${panOffset.y}px) scale(${zoomScale})`,
-                cursor: zoomScale > 1 ? (isDraggingZoom ? 'grabbing' : 'grab') : 'zoom-in',
+                transform: `translate3d(${panOffset.x}px, ${panOffset.y}px, 0) scale(${zoomScale})`,
+                transition: isDraggingZoom ? 'none' : 'transform 160ms ease-out',
               }}
-              className="max-h-[72vh] max-w-full object-contain transition-transform duration-150"
+              className="max-w-full max-h-full object-contain touch-none"
             />
 
             {lightboxImages.length > 1 && (
-              <button
-                type="button"
-                onClick={() => handleLightboxStep(1)}
-                aria-label="Próxima foto"
-                className="absolute right-3 z-10 w-10 h-10 rounded-full bg-black/65 hover:bg-purple-600 text-white flex items-center justify-center cursor-pointer"
-              >
-                <ChevronRight className="w-5 h-5" />
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => handleLightboxStep(-1)}
+                  aria-label="Foto anterior"
+                  className="absolute left-3 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-black/65 hover:bg-purple-600 text-white flex items-center justify-center cursor-pointer"
+                >
+                  <ChevronLeft className="w-5 h-5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleLightboxStep(1)}
+                  aria-label="Próxima foto"
+                  className="absolute right-3 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-black/65 hover:bg-purple-600 text-white flex items-center justify-center cursor-pointer"
+                >
+                  <ChevronRight className="w-5 h-5" />
+                </button>
+              </>
             )}
           </div>
-
-          {lightboxImages.length > 1 && (
-            <div
-              onClick={(e) => e.stopPropagation()}
-              className="mt-3 flex items-center gap-2 overflow-x-auto max-w-full px-2 py-1"
-            >
-              {lightboxImages.map((imgUrl, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  onClick={() => {
-                    setLightboxIndex(idx);
-                    resetZoomState();
-                  }}
-                  className={`w-12 h-12 rounded-lg overflow-hidden border-2 shrink-0 cursor-pointer ${
-                    lightboxIndex === idx ? 'border-purple-400 scale-105' : 'border-white/20 opacity-65 hover:opacity-100'
-                  }`}
-                >
-                  <img src={imgUrl} alt={`Miniatura ${idx + 1}`} className="w-full h-full object-cover" />
-                </button>
-              ))}
-            </div>
-          )}
         </div>
       )}
 
-      {totalItems > 0 && (
-        <button
-          onClick={() => setIsCartOpen(true)}
-          className="fixed bottom-5 right-5 z-40 bg-sr-gradient text-white px-5 py-3.5 rounded-full shadow-2xl flex items-center gap-2.5 font-semibold text-sm hover:scale-105 transition-transform cursor-pointer"
-        >
-          <ShoppingCart className="w-5 h-5" />
-          <span>Carrinho ({totalItems})</span>
-          <span className="bg-black/25 px-2.5 py-0.5 rounded-full text-xs">
-            R$ {totalPrice.toFixed(2).replace('.', ',')}
-          </span>
-        </button>
-      )}
-
-      {/* Botão flutuante de Chat em tempo real fora do rodapé */}
-      <button
-        type="button"
-        onClick={handleOpenChatModal}
-        aria-label="Abrir chat em tempo real"
-        title="Chat em tempo real"
-        className={`fixed right-5 z-40 w-13 h-13 rounded-full bg-sr-gradient text-white shadow-2xl flex items-center justify-center hover:scale-105 transition-all cursor-pointer ${
-          totalItems > 0 ? 'bottom-22' : 'bottom-5'
-        }`}
-      >
-        <MessageSquare className="w-5 h-5" />
-        {user && isAdmin && unreadAdminChatsCount > 0 && (
-          <span className="w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-[#0A090E] absolute -top-0.5 -right-0.5" />
-        )}
-      </button>
-
       {isCartOpen && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex justify-end">
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex justify-end">
           <div
             className={`w-full max-w-md h-full flex flex-col justify-between p-6 shadow-2xl border-l transition-colors ${
               isDark
@@ -6303,28 +6658,29 @@ export function App() {
                 : 'bg-white border-purple-100 text-gray-800'
             }`}
           >
-            <div className="overflow-y-auto flex-1 pr-1">
-              <div className={`flex items-center justify-between pb-4 border-b mb-4 ${isDark ? 'border-white/10' : 'border-purple-100'}`}>
-                <h3 className="font-bold text-lg flex items-center gap-2">
-                  <ShoppingCart className="w-5 h-5 text-purple-400" /> Seu Carrinho
-                </h3>
+            <div>
+              <div className={`flex items-center justify-between pb-4 border-b ${isDark ? 'border-white/10' : 'border-purple-100'}`}>
+                <div className="flex items-center gap-2">
+                  <ShoppingCart className="w-5 h-5 text-purple-400" />
+                  <h3 className="font-bold text-lg">Seu Carrinho ({totalItems})</h3>
+                </div>
                 <button
                   onClick={() => setIsCartOpen(false)}
                   className={`w-8 h-8 rounded-full flex items-center justify-center cursor-pointer ${
-                    isDark ? 'hover:bg-white/10' : 'hover:bg-purple-50'
+                    isDark ? 'hover:bg-white/10 text-zinc-300' : 'hover:bg-purple-50 text-gray-600'
                   }`}
                 >
                   <X className="w-5 h-5" />
                 </button>
               </div>
 
-              {cart.length === 0 ? (
-                <div className="text-center py-12 opacity-70 text-sm">
-                  Seu carrinho está vazio. Escolha um item para personalizar!
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  {cart.map((item) => (
+              <div className="mt-4 space-y-3 max-h-[60vh] overflow-y-auto pr-1">
+                {cart.length === 0 ? (
+                  <div className={`text-center py-12 text-sm ${isDark ? 'text-zinc-400' : 'text-gray-500'}`}>
+                    Seu carrinho está vazio. Escolha um item do catálogo!
+                  </div>
+                ) : (
+                  cart.map((item) => (
                     <div
                       key={item.cartId}
                       className={`flex gap-3 p-3 rounded-2xl border ${
@@ -6336,26 +6692,23 @@ export function App() {
                       <img
                         src={item.product.images[0] || item.product.image}
                         alt={item.product.name}
-                        onClick={() =>
-                          openLightbox(
-                            item.product.images.length > 0 ? item.product.images : [item.product.image],
-                            0,
-                            item.product.name
-                          )
-                        }
-                        className="w-16 h-16 rounded-xl object-cover shrink-0 cursor-zoom-in"
+                        className="w-16 h-16 rounded-xl object-cover shrink-0"
                       />
                       <div className="flex-1 min-w-0">
-                        <h4 className="text-xs font-semibold truncate">{item.product.name}</h4>
-                        <p className="text-[11px] opacity-75">Opção: {item.option}</p>
+                        <h4 className={`text-xs font-semibold truncate ${isDark ? 'text-zinc-100' : 'text-gray-800'}`}>
+                          {item.product.name}
+                        </h4>
+                        <p className={`text-[11px] truncate ${isDark ? 'text-zinc-400' : 'text-gray-500'}`}>
+                          Opção: {item.option}
+                        </p>
                         {item.eventDate && (
                           <p className="text-[11px] text-purple-400 font-medium">
-                            Evento: {formatDateBR(item.eventDate)}
+                            Data: {formatDateBR(item.eventDate)}
                           </p>
                         )}
                         {item.customDetails && (
-                          <p className="text-[11px] opacity-80 line-clamp-2 mt-0.5">
-                            Obs: {item.customDetails}
+                          <p className={`text-[11px] truncate ${isDark ? 'text-zinc-400' : 'text-gray-500'}`}>
+                            Tema, Nome e Idade: {item.customDetails}
                           </p>
                         )}
                         <div className="flex items-center justify-between mt-2">
@@ -6364,26 +6717,27 @@ export function App() {
                           </span>
                           <div className="flex items-center gap-1.5">
                             <button
-                              type="button"
                               onClick={() => handleUpdateQty(item.cartId, -1)}
                               className={`w-6 h-6 rounded-full border flex items-center justify-center cursor-pointer ${
-                                isDark ? 'bg-[#14121B] border-white/15' : 'bg-white border-purple-200'
+                                isDark
+                                  ? 'bg-[#14121B] border-white/15 text-zinc-200 hover:bg-white/10'
+                                  : 'bg-white border-purple-200 text-gray-700 hover:bg-purple-50'
                               }`}
                             >
                               <Minus className="w-3 h-3" />
                             </button>
                             <span className="text-xs font-semibold w-4 text-center">{item.quantity}</span>
                             <button
-                              type="button"
                               onClick={() => handleUpdateQty(item.cartId, 1)}
                               className={`w-6 h-6 rounded-full border flex items-center justify-center cursor-pointer ${
-                                isDark ? 'bg-[#14121B] border-white/15' : 'bg-white border-purple-200'
+                                isDark
+                                  ? 'bg-[#14121B] border-white/15 text-zinc-200 hover:bg-white/10'
+                                  : 'bg-white border-purple-200 text-gray-700 hover:bg-purple-50'
                               }`}
                             >
                               <Plus className="w-3 h-3" />
                             </button>
                             <button
-                              type="button"
                               onClick={() => handleRemoveItem(item.cartId)}
                               className="w-6 h-6 rounded-full text-rose-400 hover:bg-rose-500/15 flex items-center justify-center ml-1 cursor-pointer"
                             >
@@ -6393,9 +6747,9 @@ export function App() {
                         </div>
                       </div>
                     </div>
-                  ))}
-                </div>
-              )}
+                  ))
+                )}
+              </div>
             </div>
 
             {cart.length > 0 && (
@@ -6409,12 +6763,10 @@ export function App() {
                 <button
                   type="button"
                   onClick={handleCheckoutCartOnSite}
-                  className={`w-full py-3.5 px-4 rounded-full bg-sr-gradient text-white font-semibold text-sm flex items-center justify-center gap-2 hover:opacity-95 transition-opacity cursor-pointer ${
-                    isDark ? 'shadow-lg shadow-purple-950/60' : 'shadow-lg shadow-purple-200'
-                  }`}
+                  className="w-full bg-sr-gradient text-white py-3.5 rounded-full font-semibold text-sm flex items-center justify-center gap-2 shadow-lg hover:opacity-95 transition-opacity cursor-pointer"
                 >
-                  <Zap className="w-4 h-4" />
-                  Finalizar Pedido
+                  <CreditCard className="w-4 h-4" />
+                  <span>Finalizar Compra no Site</span>
                 </button>
               </div>
             )}
@@ -6422,12 +6774,91 @@ export function App() {
         </div>
       )}
 
+      {/* Pop-up deslizante de nova mensagem (canto inferior direito, quando chat está fechado) */}
+      {user && popupData && !isChatModalOpen && (
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => {
+            const targetId = popupData.threadUserId;
+            dismissPopupImmediately();
+            handleOpenChatModal(targetId);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              const targetId = popupData.threadUserId;
+              dismissPopupImmediately();
+              handleOpenChatModal(targetId);
+            }
+          }}
+          style={{
+            transform: popupVisible ? 'translateX(0)' : 'translateX(calc(100% + 28px))',
+            opacity: popupVisible ? 1 : 0,
+            transition: 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1), opacity 320ms ease',
+          }}
+          className={`fixed bottom-4 right-4 z-[58] w-72 sm:w-80 rounded-2xl p-3.5 border shadow-2xl backdrop-blur-md cursor-pointer select-none ${
+            isDark
+              ? 'bg-[#16141F]/95 border-purple-400/35 text-zinc-100 shadow-black/60 hover:border-purple-400/60'
+              : 'bg-white/95 border-purple-200 text-gray-800 shadow-purple-900/15 hover:border-purple-300'
+          }`}
+        >
+          <p className="text-xs font-bold text-purple-400 truncate">
+            {popupData.senderName}
+          </p>
+          <p className="text-xs mt-0.5 line-clamp-2 opacity-90 break-words">
+            {popupData.previewText}
+          </p>
+        </div>
+      )}
+
+      {/* Botão flutuante do Carrinho + Contador de Mensagens Não Lidas */}
+      <div className="fixed bottom-6 right-6 z-40 flex items-center gap-2.5">
+        {user && (
+          <button
+            type="button"
+            onClick={() => handleOpenChatModal()}
+            aria-label="Abrir chat"
+            title="Chat em Tempo Real"
+            className={`relative w-12 h-12 rounded-full border shadow-xl flex items-center justify-center transition-transform hover:scale-105 cursor-pointer ${
+              isDark
+                ? 'bg-[#16141F] text-pink-400 border-white/15 shadow-black/50'
+                : 'bg-white text-pink-600 border-purple-200 shadow-purple-200/60'
+            }`}
+          >
+            <MessageSquare className="w-5 h-5" />
+            {totalUnreadChatCount > 0 && (
+              <span className="absolute -top-1.5 -right-1.5 min-w-5 h-5 px-1 rounded-full bg-emerald-500 text-black text-[11px] font-extrabold flex items-center justify-center ring-2 ring-[#0A090E]">
+                {totalUnreadChatCount > 99 ? '99+' : totalUnreadChatCount}
+              </span>
+            )}
+          </button>
+        )}
+
+        <button
+          onClick={() => setIsCartOpen(true)}
+          aria-label="Abrir carrinho"
+          className="relative w-14 h-14 rounded-full bg-sr-gradient text-white shadow-xl shadow-purple-500/30 flex items-center justify-center hover:scale-105 transition-transform cursor-pointer"
+        >
+          <ShoppingCart className="w-6 h-6" />
+          {totalItems > 0 && (
+            <span
+              className={`absolute -top-1 -right-1 w-6 h-6 rounded-full text-xs font-bold flex items-center justify-center shadow-md ${
+                isDark ? 'bg-white text-purple-950' : 'bg-purple-950 text-white'
+              }`}
+            >
+              {totalItems}
+            </span>
+          )}
+        </button>
+      </div>
+
       {toast && (
         <div
-          className={`fixed top-5 right-5 z-[70] max-w-sm px-4 py-3 rounded-2xl border shadow-2xl text-xs font-semibold flex items-center gap-2.5 backdrop-blur-md ${
+          className={`fixed top-5 right-5 z-[70] px-4 py-3 rounded-2xl shadow-xl border text-xs font-semibold flex items-center gap-2 max-w-sm ${
             toast.type === 'ok'
-              ? 'bg-emerald-950/90 border-emerald-400/40 text-emerald-200'
-              : 'bg-rose-950/90 border-rose-400/40 text-rose-200'
+              ? 'bg-emerald-950/95 text-emerald-200 border-emerald-500/40'
+              : 'bg-rose-950/95 text-rose-200 border-rose-500/40'
           }`}
         >
           {toast.type === 'ok' ? (
@@ -6440,37 +6871,28 @@ export function App() {
       )}
 
       <footer
-        className={`border-t mt-12 py-6 transition-colors duration-300 ${
+        className={`mt-12 border-t transition-colors ${
           isDark
-            ? 'bg-[#0A090E] border-white/10 text-zinc-400'
+            ? 'bg-[#0E0C14] border-white/10 text-zinc-400'
             : 'bg-white border-purple-100 text-gray-500'
         }`}
       >
-        <div className="max-w-6xl mx-auto px-4 flex flex-wrap items-center justify-between gap-4 text-xs">
-          <button
-            type="button"
-            onClick={handleScrollToTop}
-            aria-label="Voltar ao topo"
-            className="flex items-center justify-center shrink-0 cursor-pointer"
-          >
-            <img
-              src="/logo-sr1.png"
-              alt="SR Produções e Eventos - Sonho Realizado"
-              className={`h-12 md:h-14 w-auto object-contain transition-all ${
-                isDark ? 'rounded-lg brightness-105 contrast-105' : 'rounded-lg'
-              }`}
-            />
-          </button>
-
-          <div className="flex flex-wrap items-center gap-2.5">
+        <div className="max-w-6xl mx-auto px-4 py-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs">
+          <div className="text-center sm:text-left">
+            <p className={`font-semibold ${isDark ? 'text-zinc-200' : 'text-gray-700'}`}>
+              SR Produções e Eventos • Sonho Realizado
+            </p>
+            <p className="mt-0.5">Personalizados, Decoração, Bolos e Doces e Convites.</p>
+          </div>
+          <div className="flex items-center gap-2.5">
             <a
               href={INSTAGRAM_URL}
               target="_blank"
               rel="noreferrer"
-              className={`inline-flex items-center justify-center gap-2 px-4 py-2 rounded-full border font-semibold transition-colors ${
+              className={`inline-flex items-center gap-2 px-4 py-2 rounded-full border font-semibold transition-colors ${
                 isDark
-                  ? 'bg-[#16141F] text-zinc-100 border-white/15 hover:bg-[#1F1C2B]'
-                  : 'bg-white text-purple-950 border-purple-200 hover:bg-purple-50'
+                  ? 'bg-[#16141F] text-zinc-100 border-white/15 hover:bg-[#1E1B2A]'
+                  : 'bg-purple-50/70 text-purple-950 border-purple-200 hover:bg-purple-100/70'
               }`}
             >
               <svg
@@ -6490,12 +6912,11 @@ export function App() {
               </svg>
               <span>Siga-nos</span>
             </a>
-
             <a
               href={`https://wa.me/${WHATSAPP_NUMBER}`}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-full bg-sr-gradient text-white font-semibold shadow-sm hover:opacity-95 transition-opacity"
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-full bg-sr-gradient text-white font-semibold shadow-sm hover:opacity-95 transition-opacity"
             >
               <MessageCircle className="w-4 h-4" />
               <span>Fale conosco</span>
