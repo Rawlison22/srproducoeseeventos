@@ -3103,14 +3103,22 @@ export function App() {
   const getStatusBadgeStyle = (status: OrderStatus) => {
     switch (status) {
       case 'Pronto':
-        return 'bg-emerald-500/20 text-emerald-300 border-emerald-500/35';
+        return isDark
+          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/35'
+          : 'bg-emerald-50 text-emerald-700 border-emerald-300';
       case 'Entregue':
-        return 'bg-sky-500/20 text-sky-300 border-sky-500/35';
+        return isDark
+          ? 'bg-sky-500/20 text-sky-300 border-sky-500/35'
+          : 'bg-sky-50 text-sky-700 border-sky-300';
       case 'Falta informações':
-        return 'bg-amber-500/20 text-amber-300 border-amber-500/35';
+        return isDark
+          ? 'bg-amber-500/20 text-amber-300 border-amber-500/35'
+          : 'bg-amber-50 text-amber-800 border-amber-300';
       case 'Preparando':
       default:
-        return 'bg-purple-500/20 text-purple-200 border-purple-500/35';
+        return isDark
+          ? 'bg-purple-500/20 text-purple-200 border-purple-500/35'
+          : 'bg-purple-50 text-purple-800 border-purple-300';
     }
   };
 
@@ -3400,7 +3408,7 @@ export function App() {
                   <p className="text-xs font-bold truncate">{displayAccountLabel}</p>
                   <p className="text-[11px] opacity-70 truncate">{user.email}</p>
                   {isAdmin && (
-                    <span className="inline-block mt-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                    <span className={`inline-block mt-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${isDark ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : 'bg-emerald-50 text-emerald-700 border border-emerald-300'}`}>
                       Administrador
                     </span>
                   )}
@@ -3441,7 +3449,7 @@ export function App() {
                     onClick={handleOpenOrdersModal}
                     className={`w-full px-4 py-3 rounded-2xl border text-xs font-semibold flex items-center justify-between transition-all cursor-pointer ${
                       isAdmin && unseenAdminOrdersCount > 0
-                        ? 'bg-emerald-500/15 text-emerald-200 border-emerald-400/40 hover:bg-emerald-500/25'
+                        ? (isDark ? 'bg-emerald-500/15 text-emerald-200 border-emerald-400/40 hover:bg-emerald-500/25' : 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100')
                         : isDark
                         ? 'bg-[#1C1926] text-zinc-100 border-white/10 hover:bg-[#252132]'
                         : 'bg-white text-purple-950 border-purple-100 hover:bg-purple-50'
@@ -3449,7 +3457,7 @@ export function App() {
                   >
                     <span className="flex items-center gap-2.5">
                       {isAdmin && unseenAdminOrdersCount > 0 ? (
-                        <BellRing className="w-4 h-4 text-emerald-300" />
+                        <BellRing className={`w-4 h-4 ${isDark ? 'text-emerald-300' : 'text-emerald-700'}`} />
                       ) : (
                         <ClipboardList className="w-4 h-4 text-purple-400" />
                       )}
@@ -3474,7 +3482,7 @@ export function App() {
                     onClick={() => handleOpenChatModal()}
                     className={`w-full px-4 py-3 rounded-2xl border text-xs font-semibold flex items-center justify-between transition-all cursor-pointer ${
                       totalUnreadChatCount > 0
-                        ? 'bg-purple-500/20 text-purple-200 border-purple-400/45 hover:bg-purple-500/30'
+                        ? (isDark ? 'bg-purple-500/20 text-purple-200 border-purple-400/45 hover:bg-purple-500/30' : 'bg-purple-100 text-purple-900 border-purple-300 hover:bg-purple-200')
                         : isDark
                         ? 'bg-[#1C1926] text-zinc-100 border-white/10 hover:bg-[#252132]'
                         : 'bg-white text-purple-950 border-purple-100 hover:bg-purple-50'
@@ -3550,8 +3558,8 @@ export function App() {
                 <span
                   className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                     notifPrefs.popupsEnabled
-                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                      : 'bg-zinc-500/20 text-zinc-400 border border-white/10'
+                      ? (isDark ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : 'bg-emerald-50 text-emerald-700 border border-emerald-300')
+                      : (isDark ? 'bg-zinc-500/20 text-zinc-400 border border-white/10' : 'bg-gray-100 text-gray-600 border border-gray-300')
                   }`}
                 >
                   {notifPrefs.popupsEnabled ? 'Ligado' : 'Desligado'}
@@ -3584,8 +3592,8 @@ export function App() {
                 <span
                   className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                     notifPrefs.soundEnabled
-                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                      : 'bg-zinc-500/20 text-zinc-400 border border-white/10'
+                      ? (isDark ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : 'bg-emerald-50 text-emerald-700 border border-emerald-300')
+                      : (isDark ? 'bg-zinc-500/20 text-zinc-400 border border-white/10' : 'bg-gray-100 text-gray-600 border border-gray-300')
                   }`}
                 >
                   {notifPrefs.soundEnabled ? 'Ligado' : 'Desligado'}
@@ -3881,7 +3889,7 @@ export function App() {
                         isDark ? 'text-zinc-400 border-white/10' : 'text-gray-500 border-purple-50'
                       }`}
                     >
-                      <span className="flex items-center gap-1 text-amber-400 font-medium">
+                      <span className={`flex items-center gap-1 ${isDark ? 'text-amber-400' : 'text-amber-600'} font-medium`}>
                         <Star className="w-3.5 h-3.5 fill-amber-400" /> {product.rating.toFixed(1)}
                       </span>
                       <span>{product.sold} pedidos</span>
@@ -3936,7 +3944,7 @@ export function App() {
               }}
               aria-label="Cancelar pagamento"
               title="Cancelar pagamento"
-              className="w-7 h-7 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer shrink-0"
+              className={`w-7 h-7 rounded-full flex items-center justify-center ${isDark ? 'hover:bg-white/10' : 'hover:bg-purple-100'} cursor-pointer shrink-0`}
             >
               <X className="w-4 h-4" />
             </button>
@@ -3953,7 +3961,7 @@ export function App() {
           >
             <div className="flex items-center justify-between pb-3 mb-4 border-b border-purple-500/15">
               <div>
-                <span className="text-[11px] font-bold uppercase tracking-wider text-purple-400 flex items-center gap-1">
+                <span className={`text-[11px] font-bold uppercase tracking-wider ${isDark ? 'text-purple-400' : 'text-purple-700'} flex items-center gap-1`}>
                   <Lock className="w-3 h-3" /> Pagamento Seguro pelo Site
                 </span>
                 <h3 className="font-bold text-lg">Confirmar e Validar Pagamento</h3>
@@ -3973,7 +3981,7 @@ export function App() {
                 }}
                 aria-label={mpPixSession?.paymentId ? 'Minimizar pagamento' : 'Fechar pagamento'}
                 title={mpPixSession?.paymentId ? 'Minimizar (o Pix continua sendo verificado)' : 'Fechar'}
-                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer"
+                className={`w-8 h-8 rounded-full flex items-center justify-center ${isDark ? 'hover:bg-white/10' : 'hover:bg-purple-100'} cursor-pointer`}
               >
                 {mpPixSession?.paymentId ? <ChevronDown className="w-5 h-5" /> : <X className="w-5 h-5" />}
               </button>
@@ -4017,7 +4025,7 @@ export function App() {
                     }}
                     className={`p-3 rounded-2xl border flex items-center justify-center gap-2 font-semibold transition-all cursor-pointer ${
                       paymentMethod === 'pix'
-                        ? 'border-purple-500 bg-purple-500/15 text-purple-200 ring-1 ring-purple-400/40'
+                        ? (isDark ? 'border-purple-500 bg-purple-500/15 text-purple-200 ring-1 ring-purple-400/40' : 'border-purple-500 bg-purple-100 text-purple-900 ring-1 ring-purple-300')
                         : isDark
                         ? 'border-white/10 bg-[#1C1926] text-zinc-300 hover:border-purple-400/30'
                         : 'border-purple-100 bg-purple-50/40 text-gray-700 hover:border-purple-300'
@@ -4035,7 +4043,7 @@ export function App() {
                     }}
                     className={`p-3 rounded-2xl border flex items-center justify-center gap-2 font-semibold transition-all cursor-pointer ${
                       paymentMethod === 'credit_card'
-                        ? 'border-purple-500 bg-purple-500/15 text-purple-200 ring-1 ring-purple-400/40'
+                        ? (isDark ? 'border-purple-500 bg-purple-500/15 text-purple-200 ring-1 ring-purple-400/40' : 'border-purple-500 bg-purple-100 text-purple-900 ring-1 ring-purple-300')
                         : isDark
                         ? 'border-white/10 bg-[#1C1926] text-zinc-300 hover:border-purple-400/30'
                         : 'border-purple-100 bg-purple-50/40 text-gray-700 hover:border-purple-300'
@@ -4071,7 +4079,7 @@ export function App() {
                             ) : null}
                           </div>
                           <div className="flex-1 space-y-1.5 text-center sm:text-left">
-                            <p className="text-[11px] uppercase tracking-wider font-bold text-purple-400">
+                            <p className={`text-[11px] uppercase tracking-wider font-bold ${isDark ? 'text-purple-400' : 'text-purple-700'}`}>
                               QR Code Pix Mercado Pago
                             </p>
                             <p className="text-xl font-bold text-sr-gradient">
@@ -4080,7 +4088,7 @@ export function App() {
                             <p className="opacity-75">
                               ID Pagamento: <strong>{mpPixSession.paymentId}</strong>
                             </p>
-                            <p className="text-emerald-400 font-semibold">
+                            <p className={`${isDark ? 'text-emerald-400' : 'text-emerald-600'} font-semibold`}>
                               {autoConfirmingOrder || mpPixSession.status === 'approved'
                                 ? 'Pagamento aprovado! Gerando pedido...'
                                 : 'Aguardando pagamento automático...'}
@@ -4095,7 +4103,7 @@ export function App() {
                               <button
                                 type="button"
                                 onClick={() => handleCopyPixPayload(mpPixSession.qrCode)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-purple-500/20 text-purple-200 hover:bg-purple-500/30 font-semibold cursor-pointer"
+                                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg ${isDark ? 'bg-purple-500/20 text-purple-200 hover:bg-purple-500/30' : 'bg-purple-100 text-purple-800 hover:bg-purple-200'} font-semibold cursor-pointer`}
                               >
                                 {copiedPixCode ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                                 <span>{copiedPixCode ? 'Copiado' : 'Copiar código'}</span>
@@ -4244,7 +4252,7 @@ export function App() {
               </div>
 
               {paymentError && (
-                <p className="text-xs text-rose-400 font-semibold">{paymentError}</p>
+                <p className={`text-xs ${isDark ? 'text-rose-400' : 'text-rose-600'} font-semibold`}>{paymentError}</p>
               )}
             </div>
           </div>
@@ -4277,7 +4285,7 @@ export function App() {
                 <button
                   type="button"
                   onClick={() => setIsOrdersModalOpen(false)}
-                  className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer"
+                  className={`w-8 h-8 rounded-full flex items-center justify-center ${isDark ? 'hover:bg-white/10' : 'hover:bg-purple-100'} cursor-pointer`}
                 >
                   <X className="w-5 h-5" />
                 </button>
@@ -4353,14 +4361,14 @@ export function App() {
                             #{ord.orderNumber}
                           </span>
                           {ord.isManual && (
-                            <span className="ml-2 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                            <span className={`ml-2 px-2 py-0.5 rounded-full text-[10px] font-bold ${isDark ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30' : 'bg-amber-50 text-amber-800 border border-amber-300'}`}>
                               Manual
                             </span>
                           )}
                           {dateLabel && (
                             <span className="text-[11px] opacity-65 ml-2">{dateLabel}</span>
                           )}
-                          <span className="ml-2 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                          <span className={`ml-2 px-2 py-0.5 rounded-full text-[10px] font-bold ${isDark ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : 'bg-emerald-50 text-emerald-700 border border-emerald-300'}`}>
                             {ord.paymentStatus || 'Pago'}
                           </span>
                           {ord.paymentMethod && (
@@ -4468,7 +4476,7 @@ export function App() {
                       )}
 
                       {isAdmin && (
-                        <div className="pt-2 border-t border-white/10 space-y-2 text-xs">
+                        <div className={`pt-2 border-t space-y-2 text-xs ${isDark ? 'border-white/10' : 'border-purple-100'}`}>
                           {!ord.finalized && (
                             <div className="flex flex-col sm:flex-row gap-2">
                               <select
@@ -4527,8 +4535,8 @@ export function App() {
                               onClick={() => handleToggleFinalizeOrder(ord)}
                               className={`px-3.5 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60 ${
                                 ord.finalized
-                                  ? 'border-amber-400/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
-                                  : 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                                  ? (isDark ? 'border-amber-400/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25' : 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100')
+                                  : (isDark ? 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25' : 'border-emerald-300 bg-emerald-50 text-emerald-800 hover:bg-emerald-100')
                               }`}
                             >
                               {ord.finalized ? (
@@ -4661,7 +4669,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setIsManualOrderFormOpen(false)}
-                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer"
+                className={`w-8 h-8 rounded-full flex items-center justify-center ${isDark ? 'hover:bg-white/10' : 'hover:bg-purple-100'} cursor-pointer`}
               >
                 <X className="w-5 h-5" />
               </button>
@@ -4896,7 +4904,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setIsChatModalOpen(false)}
-                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer"
+                className={`w-8 h-8 rounded-full flex items-center justify-center ${isDark ? 'hover:bg-white/10' : 'hover:bg-purple-100'} cursor-pointer`}
               >
                 <X className="w-5 h-5" />
               </button>
@@ -5173,7 +5181,7 @@ export function App() {
                   setEditingManagedUser(null);
                   setIsUsersModalOpen(false);
                 }}
-                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer"
+                className={`w-8 h-8 rounded-full flex items-center justify-center ${isDark ? 'hover:bg-white/10' : 'hover:bg-purple-100'} cursor-pointer`}
               >
                 <X className="w-5 h-5" />
               </button>
@@ -5188,7 +5196,7 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => setEditingManagedUser(null)}
-                    className="text-purple-400 hover:underline cursor-pointer"
+                    className={`${isDark ? 'text-purple-400' : 'text-purple-700'} hover:underline cursor-pointer`}
                   >
                     Voltar para a lista
                   </button>
@@ -5350,15 +5358,15 @@ export function App() {
                                   {fullName || (target.username ? target.username : 'Sem nome')}
                                 </span>
                                 {target.username && fullName && (
-                                  <span className="text-[11px] text-purple-400 font-medium">
+                                  <span className={`text-[11px] ${isDark ? 'text-purple-400' : 'text-purple-700'} font-medium`}>
                                     {target.username}
                                   </span>
                                 )}
                                 <span
                                   className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                                     target.isAdminUser
-                                      ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                                      : 'bg-purple-500/15 text-purple-300 border border-purple-500/20'
+                                      ? (isDark ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' : 'bg-emerald-50 text-emerald-700 border border-emerald-300')
+                                      : (isDark ? 'bg-purple-500/15 text-purple-300 border border-purple-500/20' : 'bg-purple-50 text-purple-800 border border-purple-300')
                                   }`}
                                 >
                                   {target.isAdminUser ? 'Admin' : 'Usuário'}
@@ -5392,7 +5400,9 @@ export function App() {
                               onClick={() => handleToggleAdminRole(target)}
                               className={`px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer disabled:opacity-50 ${
                                 target.isAdminUser
+                                  ? isDark
                                   ? 'border border-rose-500/40 text-rose-400 hover:bg-rose-500/15'
+                                  : 'border border-rose-300 text-rose-700 hover:bg-rose-50'
                                   : 'bg-sr-gradient text-white hover:opacity-95'
                               }`}
                             >
@@ -5426,7 +5436,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setIsProfileModalOpen(false)}
-                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer"
+                className={`w-8 h-8 rounded-full flex items-center justify-center ${isDark ? 'hover:bg-white/10' : 'hover:bg-purple-100'} cursor-pointer`}
               >
                 <X className="w-5 h-5" />
               </button>
@@ -5553,10 +5563,10 @@ export function App() {
               </div>
 
               {profileError && (
-                <p className="text-xs text-rose-400 font-medium">{profileError}</p>
+                <p className={`text-xs ${isDark ? 'text-rose-400' : 'text-rose-600'} font-medium`}>{profileError}</p>
               )}
               {profileSuccess && (
-                <p className="text-xs text-emerald-400 font-medium">{profileSuccess}</p>
+                <p className={`text-xs ${isDark ? 'text-emerald-400' : 'text-emerald-600'} font-medium`}>{profileSuccess}</p>
               )}
 
               <button
@@ -5570,7 +5580,11 @@ export function App() {
               <button
                 type="button"
                 onClick={handleLogout}
-                className="w-full py-2.5 px-4 rounded-full bg-rose-600/15 hover:bg-rose-600/25 text-rose-400 border border-rose-500/35 font-semibold text-xs flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                className={`w-full py-2.5 px-4 rounded-full border font-semibold text-xs flex items-center justify-center gap-2 transition-colors cursor-pointer ${
+                  isDark
+                    ? 'bg-rose-600/15 hover:bg-rose-600/25 text-rose-400 border-rose-500/35'
+                    : 'bg-rose-50 hover:bg-rose-100 text-rose-700 border-rose-300'
+                }`}
               >
                 <LogOut className="w-4 h-4" />
                 <span>Sair da conta</span>
@@ -5594,7 +5608,7 @@ export function App() {
               <button
                 type="button"
                 onClick={() => setIsAuthModalOpen(false)}
-                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer"
+                className={`w-8 h-8 rounded-full flex items-center justify-center ${isDark ? 'hover:bg-white/10' : 'hover:bg-purple-100'} cursor-pointer`}
               >
                 <X className="w-5 h-5" />
               </button>
@@ -5770,7 +5784,7 @@ export function App() {
               </div>
 
               {authError && (
-                <p className="text-xs text-rose-400 font-medium">{authError}</p>
+                <p className={`text-xs ${isDark ? 'text-rose-400' : 'text-rose-600'} font-medium`}>{authError}</p>
               )}
 
               <button
@@ -5791,7 +5805,7 @@ export function App() {
                     setShowPassword(false);
                     setAuthMode('register');
                   }}
-                  className="text-purple-400 hover:underline cursor-pointer"
+                  className={`${isDark ? 'text-purple-400' : 'text-purple-700'} hover:underline cursor-pointer`}
                 >
                   Ainda não tem conta? Cadastre-se como comprador
                 </button>
@@ -5803,7 +5817,7 @@ export function App() {
                     setShowPassword(false);
                     setAuthMode('login');
                   }}
-                  className="text-purple-400 hover:underline cursor-pointer"
+                  className={`${isDark ? 'text-purple-400' : 'text-purple-700'} hover:underline cursor-pointer`}
                 >
                   Já tem conta? Fazer login
                 </button>
@@ -5832,7 +5846,7 @@ export function App() {
                   stopCameraStream();
                   setIsAdminPanelOpen(false);
                 }}
-                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer"
+                className={`w-8 h-8 rounded-full flex items-center justify-center ${isDark ? 'hover:bg-white/10' : 'hover:bg-purple-100'} cursor-pointer`}
               >
                 <X className="w-5 h-5" />
               </button>
@@ -6163,7 +6177,7 @@ export function App() {
                       <span className={`text-xs font-semibold uppercase tracking-wider ${isDark ? 'text-purple-400' : 'text-purple-500'}`}>
                         SR Produções e Eventos
                       </span>
-                      <span className="inline-flex items-center gap-1 text-xs font-semibold text-amber-400">
+                      <span className={`inline-flex items-center gap-1 text-xs font-semibold ${isDark ? 'text-amber-400' : 'text-amber-600'}`}>
                         <Star className="w-3.5 h-3.5 fill-amber-400" />
                         {averageReviewRating} ({productReviews.length})
                       </span>
@@ -6563,7 +6577,7 @@ export function App() {
                                 <button
                                   type="button"
                                   onClick={() => startEditingOwnReview(rev)}
-                                  className="text-[11px] text-purple-400 hover:underline flex items-center gap-1 cursor-pointer"
+                                  className={`text-[11px] ${isDark ? 'text-purple-400' : 'text-purple-700'} hover:underline flex items-center gap-1 cursor-pointer`}
                                 >
                                   <Pencil className="w-3 h-3" />
                                   <span>Editar</span>
@@ -6614,7 +6628,7 @@ export function App() {
                                 isDark ? 'bg-[#14121B] text-zinc-200' : 'bg-purple-50/70 text-gray-800'
                               }`}
                             >
-                              <div className="flex items-center gap-1 text-[11px] font-bold text-purple-400">
+                              <div className={`flex items-center gap-1 text-[11px] font-bold ${isDark ? 'text-purple-400' : 'text-purple-700'}`}>
                                 <CornerDownRight className="w-3.5 h-3.5" />
                                 <span>Resposta da SR Produções e Eventos</span>
                               </div>
@@ -6634,7 +6648,7 @@ export function App() {
                                       [rev.id]: rev.adminReply || '',
                                     }));
                                   }}
-                                  className="text-[11px] text-purple-400 hover:underline font-semibold cursor-pointer"
+                                  className={`text-[11px] ${isDark ? 'text-purple-400' : 'text-purple-700'} hover:underline font-semibold cursor-pointer`}
                                 >
                                   {rev.adminReply ? 'Editar resposta' : 'Responder comentário'}
                                 </button>
@@ -6660,7 +6674,9 @@ export function App() {
                                     <button
                                       type="button"
                                       onClick={() => setReplyingReviewId(null)}
-                                      className="px-3 py-1 rounded-full border border-white/15 text-[11px] cursor-pointer"
+                                      className={`px-3 py-1 rounded-full border text-[11px] cursor-pointer ${
+                                        isDark ? 'border-white/15' : 'border-purple-200 text-purple-900 hover:bg-purple-50'
+                                      }`}
                                     >
                                       Cancelar
                                     </button>
@@ -6919,7 +6935,9 @@ export function App() {
                             <button
                               type="button"
                               onClick={() => handleRemoveItem(item.cartId)}
-                              className="w-6 h-6 rounded-full text-rose-400 hover:bg-rose-500/15 flex items-center justify-center ml-1 cursor-pointer"
+                              className={`w-6 h-6 rounded-full flex items-center justify-center ml-1 cursor-pointer ${
+                              isDark ? 'text-rose-400 hover:bg-rose-500/15' : 'text-rose-600 hover:bg-rose-50'
+                            }`}
                             >
                               <Trash2 className="w-3.5 h-3.5" />
                             </button>
@@ -6995,7 +7013,7 @@ export function App() {
                     e.stopPropagation();
                     dismissPopupImmediately();
                   }}
-                  className="p-0.5 rounded-full hover:bg-white/10 shrink-0 cursor-pointer"
+                  className={`p-0.5 rounded-full ${isDark ? 'hover:bg-white/10' : 'hover:bg-purple-100'} shrink-0 cursor-pointer`}
                 >
                   <X className="w-3.5 h-3.5 opacity-70" />
                 </button>
@@ -7012,8 +7030,12 @@ export function App() {
         <div
           className={`fixed bottom-24 left-1/2 -translate-x-1/2 z-[60] px-4 py-2.5 rounded-full text-xs font-semibold shadow-xl flex items-center gap-2 border ${
             toast.type === 'ok'
-              ? 'bg-emerald-950/95 text-emerald-200 border-emerald-500/40'
-              : 'bg-rose-950/95 text-rose-200 border-rose-500/40'
+              ? isDark
+                ? 'bg-emerald-950/95 text-emerald-200 border-emerald-500/40'
+                : 'bg-emerald-50 text-emerald-800 border-emerald-300'
+              : isDark
+              ? 'bg-rose-950/95 text-rose-200 border-rose-500/40'
+              : 'bg-rose-50 text-rose-800 border-rose-300'
           }`}
         >
           {toast.type === 'ok' ? (
