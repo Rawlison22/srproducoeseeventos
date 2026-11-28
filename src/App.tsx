@@ -479,6 +479,7 @@ export function App() {
   const [mpPixSession, setMpPixSession] = useState<MercadoPagoPixSession | null>(null);
   const [generatingMpPix, setGeneratingMpPix] = useState<boolean>(false);
   const [autoConfirmingOrder, setAutoConfirmingOrder] = useState<boolean>(false);
+  const [isCheckoutMinimized, setIsCheckoutMinimized] = useState<boolean>(false);
   const finalizedMpPaymentIdsRef = useRef<Set<string>>(new Set());
   const [copiedPixCode, setCopiedPixCode] = useState<boolean>(false);
   const [cardHolderInput, setCardHolderInput] = useState('');
@@ -716,7 +717,7 @@ export function App() {
   }, []);
 
   const hasAnyOverlayOpen = Boolean(
-    pendingCheckout ||
+    (pendingCheckout && !isCheckoutMinimized) ||
       isOrdersModalOpen ||
       isChatModalOpen ||
       showManualOrderNotice ||
@@ -930,6 +931,10 @@ export function App() {
     });
     return () => unsubAuth();
   }, []);
+
+  useEffect(() => {
+    if (!pendingCheckout) setIsCheckoutMinimized(false);
+  }, [pendingCheckout]);
 
   useEffect(() => {
     if (!user) return;
@@ -2337,8 +2342,17 @@ export function App() {
       setIsAuthModalOpen(true);
       return;
     }
+    if (pendingCheckout && mpPixSession?.paymentId && mpPixSession.status !== 'approved') {
+      setIsCheckoutMinimized(false);
+      setToast({
+        type: 'ok',
+        text: 'Você já tem um pagamento Pix em andamento. Conclua ou cancele antes de iniciar outro.',
+      });
+      return;
+    }
     const defaultHolder = [userProfile?.firstName, userProfile?.lastName].filter(Boolean).join(' ').trim();
 
+    setIsCheckoutMinimized(false);
     setPendingCheckout(payload);
     setPaymentMethod('pix');
     setInstallments(1);
@@ -2658,11 +2672,18 @@ export function App() {
           } catch (err) {
             console.error('Erro ao registrar pedido após aprovação do Pix:', err);
             finalizedMpPaymentIdsRef.current.delete(currentPaymentId);
-            setPaymentError('Pix aprovado no Mercado Pago, mas houve erro ao salvar o pedido.');
+            setPaymentError('Pix aprovado no Mercado Pago, mas houve erro ao salvar o pedido. Tentando novamente...');
+            // Volta o status para "pending" após alguns segundos para reativar a verificação
+            // e tentar criar o pedido de novo automaticamente.
+            window.setTimeout(() => {
+              setMpPixSession((prev) =>
+                prev && prev.paymentId === currentPaymentId && prev.status === 'approved'
+                  ? { ...prev, status: 'pending' }
+                  : prev
+              );
+            }, 8000);
           } finally {
-            if (!cancelled) {
-              setAutoConfirmingOrder(false);
-            }
+            setAutoConfirmingOrder(false);
           }
         }
       } catch {
@@ -3834,7 +3855,57 @@ export function App() {
         </div>
       </main>
 
-      {pendingCheckout && (
+      {pendingCheckout && isCheckoutMinimized && (
+        <div className="fixed bottom-4 left-4 z-50 max-w-[calc(100vw-6rem)]">
+          <div
+            className={`flex items-center gap-2 pl-4 pr-2 py-2 rounded-full border shadow-xl ${
+              isDark
+                ? 'bg-[#14121B] border-purple-500/40 text-zinc-100'
+                : 'bg-white border-purple-200 text-gray-800'
+            }`}
+          >
+            <button
+              type="button"
+              onClick={() => setIsCheckoutMinimized(false)}
+              aria-label="Reabrir pagamento"
+              className="flex items-center gap-2 text-left cursor-pointer min-w-0"
+            >
+              <span className="relative flex w-2.5 h-2.5 shrink-0">
+                <span className="absolute inline-flex w-full h-full rounded-full bg-amber-400 opacity-75 animate-ping" />
+                <span className="relative inline-flex w-2.5 h-2.5 rounded-full bg-amber-400" />
+              </span>
+              <span className="text-xs leading-tight min-w-0">
+                <span className="block font-bold truncate">
+                  {autoConfirmingOrder || mpPixSession?.status === 'approved'
+                    ? 'Pix aprovado! Criando pedido...'
+                    : 'Aguardando pagamento do Pix'}
+                </span>
+                <span className="block opacity-75">
+                  R$ {pendingCheckout.total.toFixed(2).replace('.', ',')} • toque para reabrir
+                </span>
+              </span>
+              <ChevronUp className="w-4 h-4 shrink-0 text-purple-400" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (window.confirm('Cancelar este pagamento? O QR Code Pix atual deixará de ser acompanhado.')) {
+                  savePersistedPixSession(null);
+                  setPendingCheckout(null);
+                  setMpPixSession(null);
+                }
+              }}
+              aria-label="Cancelar pagamento"
+              title="Cancelar pagamento"
+              className="w-7 h-7 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {pendingCheckout && !isCheckoutMinimized && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4">
           <div
             className={`rounded-3xl max-w-lg w-full max-h-[92vh] overflow-y-auto p-6 border shadow-2xl ${
@@ -3851,13 +3922,21 @@ export function App() {
               <button
                 type="button"
                 onClick={() => {
+                  if (mpPixSession?.paymentId) {
+                    // Pix em andamento: apenas minimiza, a verificação continua em segundo plano
+                    setPaymentMethod('pix');
+                    setIsCheckoutMinimized(true);
+                    return;
+                  }
                   savePersistedPixSession(null);
                   setPendingCheckout(null);
                   setMpPixSession(null);
                 }}
+                aria-label={mpPixSession?.paymentId ? 'Minimizar pagamento' : 'Fechar pagamento'}
+                title={mpPixSession?.paymentId ? 'Minimizar (o Pix continua sendo verificado)' : 'Fechar'}
                 className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer"
               >
-                <X className="w-5 h-5" />
+                {mpPixSession?.paymentId ? <ChevronDown className="w-5 h-5" /> : <X className="w-5 h-5" />}
               </button>
             </div>
 
