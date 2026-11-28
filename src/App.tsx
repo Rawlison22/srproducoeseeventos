@@ -157,6 +157,7 @@ interface UserProfile {
   phone: string;
   photoURL: string;
   email: string;
+  theme?: 'dark' | 'light';
 }
 
 interface ManagedUserProfile extends UserProfile {
@@ -189,6 +190,18 @@ interface PersistedPixCheckout {
 const PIX_SESSION_STORAGE_KEY = 'sr_mp_pix_session_v1';
 const PIX_SESSION_MAX_AGE_MS = 30 * 60 * 1000;
 const NOTIF_PREFS_STORAGE_KEY = 'sr_chat_notif_prefs_v1';
+const THEME_STORAGE_KEY = 'sr_theme_v1';
+
+function readStoredTheme(): boolean {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'light') return false;
+    if (saved === 'dark') return true;
+  } catch {
+    // Ignora falhas de armazenamento
+  }
+  return true;
+}
 
 const ORDER_STATUS_OPTIONS: OrderStatus[] = [
   'Preparando',
@@ -470,7 +483,7 @@ export function App() {
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [selectedProductImgIdx, setSelectedProductImgIdx] = useState(0);
   const [cardActiveImages, setCardActiveImages] = useState<Record<string, number>>({});
-  const [isDark, setIsDark] = useState(true);
+  const [isDark, setIsDark] = useState<boolean>(readStoredTheme);
   const [isMenuDrawerOpen, setIsMenuDrawerOpen] = useState(false);
 
   const [pendingCheckout, setPendingCheckout] = useState<CheckoutPayload | null>(null);
@@ -875,6 +888,9 @@ export function App() {
           setIsAdmin(adminSnap.exists() && adminSnap.data()?.active === true);
           if (profileSnap.exists()) {
             const p = profileSnap.data();
+            if (p.theme === 'dark' || p.theme === 'light') {
+              setIsDark(p.theme === 'dark');
+            }
             setUserProfile({
               username: p.username ?? '',
               usernameLower: p.usernameLower ?? '',
@@ -935,6 +951,26 @@ export function App() {
   useEffect(() => {
     if (!pendingCheckout) setIsCheckoutMinimized(false);
   }, [pendingCheckout]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, isDark ? 'dark' : 'light');
+    } catch {
+      // Ignora falhas de armazenamento
+    }
+  }, [isDark]);
+
+  const handleToggleTheme = () => {
+    const nextIsDark = !isDark;
+    setIsDark(nextIsDark);
+    if (user && userProfile) {
+      updateDoc(doc(db, 'users', user.uid), {
+        theme: nextIsDark ? 'dark' : 'light',
+      }).catch((err) => {
+        console.error('Erro ao salvar tema no perfil:', err);
+      });
+    }
+  };
 
   useEffect(() => {
     if (!user) return;
@@ -2954,7 +2990,10 @@ export function App() {
           email: trimmedEmail,
         };
         await Promise.all([
-          setDoc(doc(db, 'users', cred.user.uid), profileData),
+          setDoc(doc(db, 'users', cred.user.uid), {
+            ...profileData,
+            theme: isDark ? 'dark' : 'light',
+          }),
           setDoc(doc(db, 'usernames', cleanUsernameLower), {
             uid: cred.user.uid,
             email: trimmedEmail,
@@ -3561,7 +3600,7 @@ export function App() {
 
               <button
                 type="button"
-                onClick={() => setIsDark((prev) => !prev)}
+                onClick={handleToggleTheme}
                 className={`w-full px-4 py-3 rounded-2xl border text-xs font-semibold flex items-center justify-between transition-all cursor-pointer ${
                   isDark
                     ? 'bg-[#1C1926] text-purple-200 border-white/10 hover:bg-[#252132]'
