@@ -6,7 +6,8 @@ import {
   Eye, EyeOff, Pencil, ImagePlus, Camera, ZoomIn, ZoomOut, RotateCcw,
   ChevronLeft, ChevronRight, Maximize2, CirclePlus, CheckCircle2, AlertCircle,
   Users, ClipboardList, Send, Video, CornerDownRight, CreditCard, QrCode, Zap,
-  ChevronDown, ChevronUp, BellRing, Lock, Copy, Check, Menu, Settings, LogIn
+  ChevronDown, ChevronUp, BellRing, Lock, Copy, Check, Menu, Settings, LogIn,
+  Archive, RotateCw, MessageSquare
 } from 'lucide-react';
 import {
   onAuthStateChanged,
@@ -30,7 +31,8 @@ import {
   setDoc,
   writeBatch,
   serverTimestamp,
-  orderBy
+  orderBy,
+  runTransaction
 } from 'firebase/firestore';
 import { auth, db } from './firebase';
 
@@ -94,10 +96,33 @@ interface OrderRecord {
   installments?: number;
   adminNotified?: boolean;
   adminSeen?: boolean;
+  finalized?: boolean;
+  finalizedAtMs?: number;
+  isManual?: boolean;
   items: OrderItemSummary[];
   total: number;
   status: OrderStatus;
   adminNote: string;
+  createdAtMs: number;
+}
+
+interface ChatThread {
+  userId: string;
+  customerName: string;
+  customerUsername: string;
+  customerPhotoURL: string;
+  lastMessageText: string;
+  lastMessageAtMs: number;
+  lastSenderRole: 'customer' | 'admin';
+  unreadByAdmin?: boolean;
+}
+
+interface ChatMessage {
+  id: string;
+  senderId: string;
+  senderRole: 'customer' | 'admin';
+  senderDisplayName: string;
+  text: string;
   createdAtMs: number;
 }
 
@@ -246,14 +271,36 @@ function normalizeUsername(raw: string): string {
   return raw.trim().toLowerCase().replace(/^@+/, '').replace(/\s+/g, '');
 }
 
-function generateOrderCode(): string {
+function getTodayDateKey(): string {
   const now = new Date();
-  const y = now.getFullYear();
-  const m = String(now.getMonth() + 1).padStart(2, '0');
   const d = String(now.getDate()).padStart(2, '0');
-  const randomChars = Math.random().toString(36).substring(2, 8).toUpperCase();
-  const randomNum = Math.floor(100 + Math.random() * 900);
-  return `PED-${y}${m}${d}-${randomNum}${randomChars}`;
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const y = now.getFullYear();
+  return `${d}${m}${y}`;
+}
+
+async function generateSequentialOrderCode(): Promise<string> {
+  const dateKey = getTodayDateKey();
+  const counterRef = doc(db, 'counters', `orders_${dateKey}`);
+
+  const nextSeq = await runTransaction(db, async (tx) => {
+    const snap = await tx.get(counterRef);
+    const current = snap.exists() ? Number(snap.data()?.count ?? 0) : 0;
+    const next = current + 1;
+    tx.set(
+      counterRef,
+      {
+        count: next,
+        dateKey,
+        updatedAtMs: Date.now(),
+      },
+      { merge: true }
+    );
+    return next;
+  });
+
+  const formattedSeq = String(nextSeq).padStart(3, '0');
+  return `${dateKey}-${formattedSeq}`;
 }
 
 function formatDateBR(isoDate: string): string {
@@ -385,11 +432,43 @@ export function App() {
 
   const [orders, setOrders] = useState<OrderRecord[]>([]);
   const [isOrdersModalOpen, setIsOrdersModalOpen] = useState(false);
+  const [adminOrdersTab, setAdminOrdersTab] = useState<'ativos' | 'finalizados'>('ativos');
   const [expandedOrderIds, setExpandedOrderIds] = useState<Record<string, boolean>>({});
   const [orderStatusDrafts, setOrderStatusDrafts] = useState<Record<string, OrderStatus>>({});
   const [orderNoteDrafts, setOrderNoteDrafts] = useState<Record<string, string>>({});
   const [savingOrderId, setSavingOrderId] = useState<string | null>(null);
+  const [togglingFinalizeOrderId, setTogglingFinalizeOrderId] = useState<string | null>(null);
   const seenNotifiedOrderIdsRef = useRef<Set<string>>(new Set());
+
+  // Pedido Manual (Admin)
+  const [showManualOrderNotice, setShowManualOrderNotice] = useState(false);
+  const [isManualOrderFormOpen, setIsManualOrderFormOpen] = useState(false);
+  const [manualCustomerUsers, setManualCustomerUsers] = useState<ManagedUserProfile[]>([]);
+  const [manualSelectedUserId, setManualSelectedUserId] = useState('');
+  const [manualCustomerName, setManualCustomerName] = useState('');
+  const [manualCustomerUsername, setManualCustomerUsername] = useState('');
+  const [manualCustomerEmail, setManualCustomerEmail] = useState('');
+  const [manualCustomerPhone, setManualCustomerPhone] = useState('');
+  const [manualProductId, setManualProductId] = useState('');
+  const [manualProductName, setManualProductName] = useState('');
+  const [manualOption, setManualOption] = useState('Padrão');
+  const [manualEventDate, setManualEventDate] = useState('');
+  const [manualCustomDetails, setManualCustomDetails] = useState('');
+  const [manualQuantity, setManualQuantity] = useState(1);
+  const [manualTotalPrice, setManualTotalPrice] = useState('');
+  const [manualPaymentMethod, setManualPaymentMethod] = useState<PaymentMethod>('pix');
+  const [manualPaymentReference, setManualPaymentReference] = useState('');
+  const [manualAdminNote, setManualAdminNote] = useState('');
+  const [savingManualOrder, setSavingManualOrder] = useState(false);
+
+  // Chat em tempo real
+  const [isChatModalOpen, setIsChatModalOpen] = useState(false);
+  const [chatThreads, setChatThreads] = useState<ChatThread[]>([]);
+  const [selectedChatUserId, setSelectedChatUserId] = useState<string | null>(null);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
+  const [chatInputText, setChatInputText] = useState('');
+  const [sendingChatMessage, setSendingChatMessage] = useState(false);
+  const chatMessagesEndRef = useRef<HTMLDivElement | null>(null);
 
   const [lightboxImages, setLightboxImages] = useState<string[]>([]);
   const [lightboxIndex, setLightboxIndex] = useState(0);
@@ -472,6 +551,9 @@ export function App() {
   const hasAnyOverlayOpen = Boolean(
     pendingCheckout ||
       isOrdersModalOpen ||
+      isChatModalOpen ||
+      showManualOrderNotice ||
+      isManualOrderFormOpen ||
       isUsersModalOpen ||
       isProfileModalOpen ||
       isAuthModalOpen ||
@@ -661,11 +743,17 @@ export function App() {
         setIsAdmin(false);
         setUserProfile(null);
         setOrders([]);
+        setChatThreads([]);
+        setChatMessages([]);
+        setSelectedChatUserId(null);
         setPendingCheckout(null);
         setMpPixSession(null);
         setIsProfileModalOpen(false);
         setIsUsersModalOpen(false);
         setIsOrdersModalOpen(false);
+        setIsChatModalOpen(false);
+        setShowManualOrderNotice(false);
+        setIsManualOrderFormOpen(false);
         setIsMenuDrawerOpen(false);
         setEditingManagedUser(null);
         setIsAdminPanelOpen(false);
@@ -774,6 +862,9 @@ export function App() {
           installments: data.installments ? Number(data.installments) : undefined,
           adminNotified: Boolean(data.adminNotified ?? true),
           adminSeen: Boolean(data.adminSeen ?? false),
+          finalized: Boolean(data.finalized ?? false),
+          finalizedAtMs: Number(data.finalizedAtMs ?? 0),
+          isManual: Boolean(data.isManual ?? false),
           items: Array.isArray(data.items) ? data.items : [],
           total: Number(data.total ?? 0),
           status: validStatus,
@@ -785,7 +876,7 @@ export function App() {
 
       if (isAdmin) {
         const newlyArrived = parsed.filter(
-          (o) => !o.adminSeen && !seenNotifiedOrderIdsRef.current.has(o.id)
+          (o) => !o.finalized && !o.adminSeen && !seenNotifiedOrderIdsRef.current.has(o.id)
         );
         if (newlyArrived.length > 0) {
           newlyArrived.forEach((o) => seenNotifiedOrderIdsRef.current.add(o.id));
@@ -821,9 +912,101 @@ export function App() {
     return () => unsubOrders();
   }, [user, isAdmin]);
 
+  // Listener das conversas do chat em tempo real
+  useEffect(() => {
+    if (!user) {
+      setChatThreads([]);
+      return;
+    }
+
+    if (isAdmin) {
+      const threadsRef = collection(db, 'chats');
+      const unsubThreads = onSnapshot(
+        threadsRef,
+        (snapshot) => {
+          const list: ChatThread[] = snapshot.docs.map((d) => {
+            const data = d.data();
+            return {
+              userId: d.id,
+              customerName: data.customerName ?? 'Cliente',
+              customerUsername: data.customerUsername ?? '',
+              customerPhotoURL: data.customerPhotoURL ?? '',
+              lastMessageText: data.lastMessageText ?? '',
+              lastMessageAtMs: Number(data.lastMessageAtMs ?? 0),
+              lastSenderRole: data.lastSenderRole === 'admin' ? 'admin' : 'customer',
+              unreadByAdmin: Boolean(data.unreadByAdmin ?? false),
+            };
+          });
+          list.sort((a, b) => b.lastMessageAtMs - a.lastMessageAtMs);
+          setChatThreads(list);
+        },
+        (err) => {
+          console.error('Erro ao carregar conversas do chat:', err);
+        }
+      );
+      return () => unsubThreads();
+    } else {
+      setSelectedChatUserId(user.uid);
+    }
+  }, [user, isAdmin]);
+
+  // Listener das mensagens da conversa ativa
+  useEffect(() => {
+    if (!user || !isChatModalOpen) {
+      setChatMessages([]);
+      return;
+    }
+
+    const activeThreadId = isAdmin ? selectedChatUserId : user.uid;
+    if (!activeThreadId) {
+      setChatMessages([]);
+      return;
+    }
+
+    const msgsRef = collection(db, 'chats', activeThreadId, 'messages');
+    const qMsgs = query(msgsRef, orderBy('createdAtMs', 'asc'));
+
+    const unsubMsgs = onSnapshot(
+      qMsgs,
+      (snapshot) => {
+        const parsed: ChatMessage[] = snapshot.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            senderId: data.senderId ?? '',
+            senderRole: data.senderRole === 'admin' ? 'admin' : 'customer',
+            senderDisplayName:
+              data.senderRole === 'admin'
+                ? 'SR Produções e Eventos'
+                : data.senderDisplayName ?? 'Cliente',
+            text: data.text ?? '',
+            createdAtMs: Number(data.createdAtMs ?? 0),
+          };
+        });
+        setChatMessages(parsed);
+
+        if (isAdmin) {
+          updateDoc(doc(db, 'chats', activeThreadId), {
+            unreadByAdmin: false,
+          }).catch(() => {});
+        }
+      },
+      (err) => {
+        console.error('Erro ao carregar mensagens:', err);
+      }
+    );
+
+    return () => unsubMsgs();
+  }, [user, isAdmin, isChatModalOpen, selectedChatUserId]);
+
+  useEffect(() => {
+    if (!isChatModalOpen) return;
+    chatMessagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [chatMessages, isChatModalOpen]);
+
   const markOrdersAsSeenByAdmin = async () => {
     if (!isAdmin) return;
-    const unseen = orders.filter((o) => !o.adminSeen);
+    const unseen = orders.filter((o) => !o.adminSeen && !o.finalized);
     if (unseen.length === 0) return;
 
     await Promise.all(
@@ -837,9 +1020,262 @@ export function App() {
 
   const handleOpenOrdersModal = () => {
     setIsMenuDrawerOpen(false);
+    setAdminOrdersTab('ativos');
     setIsOrdersModalOpen(true);
     if (isAdmin) {
       markOrdersAsSeenByAdmin();
+    }
+  };
+
+  const handleOpenChatModal = () => {
+    if (!user) {
+      setToast({ type: 'err', text: 'Faça login para acessar o chat em tempo real.' });
+      setIsAuthModalOpen(true);
+      return;
+    }
+    setIsMenuDrawerOpen(false);
+    if (!isAdmin) {
+      setSelectedChatUserId(user.uid);
+    }
+    setIsChatModalOpen(true);
+  };
+
+  const handleSendChatMessage = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user) return;
+    const cleanText = chatInputText.trim();
+    if (!cleanText) return;
+
+    const targetThreadUserId = isAdmin ? selectedChatUserId : user.uid;
+    if (!targetThreadUserId) {
+      setToast({ type: 'err', text: 'Selecione um cliente na lista para responder.' });
+      return;
+    }
+
+    setSendingChatMessage(true);
+    try {
+      const nowMs = Date.now();
+      const customerFullName = [userProfile?.firstName, userProfile?.lastName]
+        .filter(Boolean)
+        .join(' ')
+        .trim();
+      const customerLabel =
+        customerFullName || userProfile?.username || user.email || 'Cliente';
+
+      const senderRole: 'customer' | 'admin' = isAdmin ? 'admin' : 'customer';
+      const senderDisplayName = isAdmin
+        ? 'SR Produções e Eventos'
+        : customerLabel;
+
+      const threadRef = doc(db, 'chats', targetThreadUserId);
+
+      if (!isAdmin) {
+        await setDoc(
+          threadRef,
+          {
+            userId: user.uid,
+            customerName: customerLabel,
+            customerUsername: userProfile?.username || '',
+            customerPhotoURL: userProfile?.photoURL || '',
+            lastMessageText: cleanText,
+            lastMessageAtMs: nowMs,
+            lastSenderRole: 'customer',
+            unreadByAdmin: true,
+          },
+          { merge: true }
+        );
+      } else {
+        await setDoc(
+          threadRef,
+          {
+            userId: targetThreadUserId,
+            lastMessageText: cleanText,
+            lastMessageAtMs: nowMs,
+            lastSenderRole: 'admin',
+            unreadByAdmin: false,
+          },
+          { merge: true }
+        );
+      }
+
+      await addDoc(collection(db, 'chats', targetThreadUserId, 'messages'), {
+        senderId: user.uid,
+        senderRole,
+        senderDisplayName,
+        text: cleanText,
+        createdAtMs: nowMs,
+        createdAt: serverTimestamp(),
+      });
+
+      setChatInputText('');
+    } catch (err) {
+      console.error('Erro ao enviar mensagem no chat:', err);
+      setToast({ type: 'err', text: 'Não foi possível enviar a mensagem. Verifique sua conexão.' });
+    } finally {
+      setSendingChatMessage(false);
+    }
+  };
+
+  const handleOpenManualOrderFlow = async () => {
+    if (!isAdmin) return;
+    setShowManualOrderNotice(true);
+    if (manualCustomerUsers.length === 0) {
+      try {
+        const usersSnap = await getDocs(collection(db, 'users'));
+        const list: ManagedUserProfile[] = usersSnap.docs.map((d) => {
+          const data = d.data();
+          return {
+            uid: d.id,
+            username: data.username ?? '',
+            usernameLower: data.usernameLower ?? '',
+            firstName: data.firstName ?? '',
+            lastName: data.lastName ?? '',
+            phone: data.phone ?? '',
+            photoURL: data.photoURL ?? '',
+            email: data.email ?? '',
+            isAdminUser: false,
+          };
+        });
+        setManualCustomerUsers(list);
+      } catch {
+        // Permite preenchimento manual mesmo se falhar
+      }
+    }
+  };
+
+  const handleConfirmManualNoticeAndOpenForm = () => {
+    setShowManualOrderNotice(false);
+    setManualSelectedUserId('');
+    setManualCustomerName('');
+    setManualCustomerUsername('');
+    setManualCustomerEmail('');
+    setManualCustomerPhone('');
+    const firstProd = products[0];
+    setManualProductId(firstProd?.id || 'manual');
+    setManualProductName(firstProd?.name || '');
+    setManualOption(firstProd?.options?.[0] || 'Padrão');
+    setManualEventDate('');
+    setManualCustomDetails('');
+    setManualQuantity(1);
+    setManualTotalPrice(firstProd ? firstProd.price.toFixed(2).replace('.', ',') : '');
+    setManualPaymentMethod('pix');
+    setManualPaymentReference('');
+    setManualAdminNote('');
+    setIsManualOrderFormOpen(true);
+  };
+
+  const handleSelectManualCustomer = (uid: string) => {
+    setManualSelectedUserId(uid);
+    if (!uid) return;
+    const found = manualCustomerUsers.find((u) => u.uid === uid);
+    if (!found) return;
+    const fullName = [found.firstName, found.lastName].filter(Boolean).join(' ').trim();
+    setManualCustomerName(fullName || found.username || found.email || 'Cliente');
+    setManualCustomerUsername(found.username || '');
+    setManualCustomerEmail(found.email || '');
+    setManualCustomerPhone(found.phone || '');
+  };
+
+  const handleSelectManualProduct = (prodId: string) => {
+    setManualProductId(prodId);
+    const found = products.find((p) => p.id === prodId);
+    if (!found) return;
+    setManualProductName(found.name);
+    setManualOption(found.options[0] || 'Padrão');
+    const totalCalc = found.price * Math.max(1, manualQuantity);
+    setManualTotalPrice(totalCalc.toFixed(2).replace('.', ','));
+  };
+
+  const handleCreateManualOrder = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isAdmin || !user) return;
+
+    const cleanCustomerName = manualCustomerName.trim();
+    const cleanProductName = manualProductName.trim();
+    const parsedTotal = parseFloat(manualTotalPrice.replace(',', '.')) || 0;
+    const qty = Math.max(1, Number(manualQuantity) || 1);
+
+    if (!cleanCustomerName || !cleanProductName || parsedTotal <= 0) {
+      setToast({
+        type: 'err',
+        text: 'Preencha o cliente, o produto/descrição e um valor válido.',
+      });
+      return;
+    }
+
+    setSavingManualOrder(true);
+    try {
+      const orderCode = await generateSequentialOrderCode();
+      const createdAtMs = Date.now();
+      const unitPrice = Number((parsedTotal / qty).toFixed(2));
+
+      const itemSummary: OrderItemSummary = {
+        productId: manualProductId || 'manual',
+        productName: cleanProductName,
+        option: manualOption.trim() || 'Padrão',
+        eventDate: manualEventDate,
+        customDetails: manualCustomDetails.trim(),
+        quantity: qty,
+        unitPrice,
+      };
+
+      await addDoc(collection(db, 'orders'), {
+        orderNumber: orderCode,
+        userId: manualSelectedUserId || 'manual_customer',
+        customerName: cleanCustomerName,
+        customerUsername: manualCustomerUsername.trim(),
+        customerEmail: manualCustomerEmail.trim(),
+        customerPhone: manualCustomerPhone.trim(),
+        paymentMethod: manualPaymentMethod,
+        paymentStatus: 'Pago',
+        paymentReference: manualPaymentReference.trim() || 'MANUAL-VALIDADO',
+        adminNotified: true,
+        adminSeen: true,
+        finalized: false,
+        finalizedAtMs: 0,
+        isManual: true,
+        items: [itemSummary],
+        total: parsedTotal,
+        status: 'Preparando' as OrderStatus,
+        adminNote: manualAdminNote.trim(),
+        createdAtMs,
+        createdAt: serverTimestamp(),
+      });
+
+      setIsManualOrderFormOpen(false);
+      setToast({
+        type: 'ok',
+        text: `Pedido manual #${orderCode} adicionado com sucesso!`,
+      });
+    } catch (err) {
+      console.error('Erro ao criar pedido manual:', err);
+      setToast({ type: 'err', text: 'Não foi possível criar o pedido manual.' });
+    } finally {
+      setSavingManualOrder(false);
+    }
+  };
+
+  const handleToggleFinalizeOrder = async (ord: OrderRecord) => {
+    if (!isAdmin) return;
+    const nextFinalized = !ord.finalized;
+    setTogglingFinalizeOrderId(ord.id);
+    try {
+      await updateDoc(doc(db, 'orders', ord.id), {
+        finalized: nextFinalized,
+        finalizedAtMs: nextFinalized ? Date.now() : 0,
+        updatedAtMs: Date.now(),
+      });
+      setToast({
+        type: 'ok',
+        text: nextFinalized
+          ? `Pedido #${ord.orderNumber} finalizado e movido para a lista de finalizados.`
+          : `Pedido #${ord.orderNumber} reaberto com sucesso!`,
+      });
+    } catch (err) {
+      console.error('Erro ao alterar finalização do pedido:', err);
+      setToast({ type: 'err', text: 'Não foi possível atualizar a situação do pedido.' });
+    } finally {
+      setTogglingFinalizeOrderId(null);
     }
   };
 
@@ -1282,7 +1718,17 @@ export function App() {
 
   const totalItems = cart.reduce((acc, item) => acc + item.quantity, 0);
   const totalPrice = cart.reduce((acc, item) => acc + item.product.price * item.quantity, 0);
-  const unseenAdminOrdersCount = isAdmin ? orders.filter((o) => !o.adminSeen).length : 0;
+
+  const activeOrders = orders.filter((o) => !o.finalized);
+  const finalizedOrders = orders.filter((o) => Boolean(o.finalized));
+  const unseenAdminOrdersCount = isAdmin ? activeOrders.filter((o) => !o.adminSeen).length : 0;
+  const unreadAdminChatsCount = isAdmin ? chatThreads.filter((t) => Boolean(t.unreadByAdmin)).length : 0;
+
+  const displayedOrders = isAdmin
+    ? adminOrdersTab === 'ativos'
+      ? activeOrders
+      : finalizedOrders
+    : activeOrders;
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
@@ -1473,6 +1919,18 @@ export function App() {
       };
 
       await setDoc(doc(db, 'users', user.uid), updatedProfile, { merge: true });
+
+      const customerFullName = [cleanFirst, cleanLast].filter(Boolean).join(' ').trim();
+      await setDoc(
+        doc(db, 'chats', user.uid),
+        {
+          customerName: customerFullName || cleanUsername || cleanEmail,
+          customerUsername: cleanUsername,
+          customerPhotoURL: profileAvatar,
+        },
+        { merge: true }
+      ).catch(() => {});
+
       setUserProfile(updatedProfile);
       setProfileSuccess('Perfil atualizado com sucesso!');
     } catch (err: any) {
@@ -1767,6 +2225,9 @@ export function App() {
           installments: existingData.installments ? Number(existingData.installments) : undefined,
           adminNotified: Boolean(existingData.adminNotified ?? true),
           adminSeen: Boolean(existingData.adminSeen ?? false),
+          finalized: Boolean(existingData.finalized ?? false),
+          finalizedAtMs: Number(existingData.finalizedAtMs ?? 0),
+          isManual: Boolean(existingData.isManual ?? false),
           items: Array.isArray(existingData.items) ? existingData.items : items,
           total: Number(existingData.total ?? orderTotal),
           status: existingData.status ?? 'Preparando',
@@ -1776,14 +2237,7 @@ export function App() {
       }
     }
 
-    let orderCode = generateOrderCode();
-    for (let attempt = 0; attempt < 5; attempt++) {
-      const existingSnap = await getDocs(
-        query(collection(db, 'orders'), where('orderNumber', '==', orderCode))
-      );
-      if (existingSnap.empty) break;
-      orderCode = generateOrderCode();
-    }
+    const orderCode = await generateSequentialOrderCode();
 
     const fullName = [userProfile?.firstName, userProfile?.lastName].filter(Boolean).join(' ').trim();
     const createdAtMs = Date.now();
@@ -1802,6 +2256,9 @@ export function App() {
         : {}),
       adminNotified: true,
       adminSeen: false,
+      finalized: false,
+      finalizedAtMs: 0,
+      isManual: false,
       items,
       total: orderTotal,
       status: 'Preparando' as OrderStatus,
@@ -2280,6 +2737,9 @@ export function App() {
   };
 
   const reviewPhotoUrls = reviewMedia.filter((m) => m.type === 'image').map((m) => m.url);
+  const selectedChatThread = isAdmin
+    ? chatThreads.find((t) => t.userId === selectedChatUserId) ?? null
+    : null;
 
   return (
     <div
@@ -2487,7 +2947,7 @@ export function App() {
               className="relative p-1.5 hover:opacity-85 transition-opacity cursor-pointer"
             >
               <Menu className="w-7 h-7 text-purple-400" />
-              {user && isAdmin && unseenAdminOrdersCount > 0 && (
+              {user && isAdmin && (unseenAdminOrdersCount > 0 || unreadAdminChatsCount > 0) && (
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-400 ring-2 ring-[#0A090E] absolute top-1 right-1" />
               )}
             </button>
@@ -2617,14 +3077,43 @@ export function App() {
                       )}
                       <span>
                         {isAdmin
-                          ? `Pedidos (${orders.length})`
-                          : `Meus Pedidos (${orders.length})`}
+                          ? `Pedidos (${activeOrders.length})`
+                          : `Meus Pedidos (${activeOrders.length})`}
                       </span>
                     </span>
                     <span className="flex items-center gap-1.5">
                       {isAdmin && unseenAdminOrdersCount > 0 && (
                         <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500 text-black">
                           +{unseenAdminOrdersCount} novo{unseenAdminOrdersCount > 1 ? 's' : ''}
+                        </span>
+                      )}
+                      <ChevronRight className="w-4 h-4 opacity-50" />
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleOpenChatModal}
+                    className={`w-full px-4 py-3 rounded-2xl border text-xs font-semibold flex items-center justify-between transition-all cursor-pointer ${
+                      isAdmin && unreadAdminChatsCount > 0
+                        ? 'bg-purple-500/20 text-purple-200 border-purple-400/45 hover:bg-purple-500/30'
+                        : isDark
+                        ? 'bg-[#1C1926] text-zinc-100 border-white/10 hover:bg-[#252132]'
+                        : 'bg-white text-purple-950 border-purple-100 hover:bg-purple-50'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2.5">
+                      <MessageSquare className="w-4 h-4 text-pink-400" />
+                      <span>
+                        {isAdmin
+                          ? `Chat Clientes (${chatThreads.length})`
+                          : 'Chat em Tempo Real'}
+                      </span>
+                    </span>
+                    <span className="flex items-center gap-1.5">
+                      {isAdmin && unreadAdminChatsCount > 0 && (
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-pink-500 text-white">
+                          {unreadAdminChatsCount}
                         </span>
                       )}
                       <ChevronRight className="w-4 h-4 opacity-50" />
@@ -2718,7 +3207,7 @@ export function App() {
                 <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z" />
                 <line x1="17.5" x2="17.51" y1="6.5" y2="6.5" />
               </svg>
-              <span>Instagram</span>
+              <span>Siga-nos</span>
             </a>
 
             <a
@@ -3265,29 +3754,75 @@ export function App() {
               isDark ? 'bg-[#14121B] border-white/10 text-zinc-100' : 'bg-white border-purple-100 text-gray-800'
             }`}
           >
-            <div className="flex items-center justify-between mb-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
               <h3 className="font-bold text-lg flex items-center gap-2">
                 <ClipboardList className="w-5 h-5 text-purple-400" />
                 <span>{isAdmin ? 'Lista e Andamento de Pedidos' : 'Meus Pedidos'}</span>
               </h3>
-              <button
-                type="button"
-                onClick={() => setIsOrdersModalOpen(false)}
-                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
+              <div className="flex items-center gap-2">
+                {isAdmin && (
+                  <button
+                    type="button"
+                    onClick={handleOpenManualOrderFlow}
+                    className="px-3.5 py-2 rounded-full bg-sr-gradient text-white text-xs font-semibold flex items-center gap-1.5 shadow-sm hover:opacity-95 cursor-pointer"
+                  >
+                    <CirclePlus className="w-3.5 h-3.5" />
+                    <span>Adicionar Pedido Manual</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setIsOrdersModalOpen(false)}
+                  className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
             </div>
 
-            {orders.length === 0 ? (
+            {isAdmin && (
+              <div className="flex items-center gap-2 mb-4">
+                <button
+                  type="button"
+                  onClick={() => setAdminOrdersTab('ativos')}
+                  className={`px-3.5 py-1.5 rounded-full text-xs font-semibold border transition-colors cursor-pointer ${
+                    adminOrdersTab === 'ativos'
+                      ? 'bg-sr-gradient text-white border-transparent'
+                      : isDark
+                      ? 'bg-[#1C1926] border-white/10 text-zinc-300 hover:bg-white/10'
+                      : 'bg-purple-50/60 border-purple-200 text-purple-900 hover:bg-purple-100'
+                  }`}
+                >
+                  Pedidos Ativos ({activeOrders.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAdminOrdersTab('finalizados')}
+                  className={`px-3.5 py-1.5 rounded-full text-xs font-semibold border flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    adminOrdersTab === 'finalizados'
+                      ? 'bg-sr-gradient text-white border-transparent'
+                      : isDark
+                      ? 'bg-[#1C1926] border-white/10 text-zinc-300 hover:bg-white/10'
+                      : 'bg-purple-50/60 border-purple-200 text-purple-900 hover:bg-purple-100'
+                  }`}
+                >
+                  <Archive className="w-3.5 h-3.5" />
+                  <span>Pedidos Finalizados ({finalizedOrders.length})</span>
+                </button>
+              </div>
+            )}
+
+            {displayedOrders.length === 0 ? (
               <p className="text-xs text-center py-8 opacity-75">
                 {isAdmin
-                  ? 'Nenhum pedido pago registrado ainda.'
-                  : 'Você ainda não possui pedidos. Selecione os detalhes no produto e finalize o pagamento pelo site.'}
+                  ? adminOrdersTab === 'ativos'
+                    ? 'Nenhum pedido ativo registrado ainda.'
+                    : 'Nenhum pedido finalizado ainda.'
+                  : 'Você ainda não possui pedidos em andamento.'}
               </p>
             ) : (
               <div className="space-y-3">
-                {orders.map((ord) => {
+                {displayedOrders.map((ord) => {
                   const currentStatusDraft = orderStatusDrafts[ord.id] ?? ord.status;
                   const currentNoteDraft = orderNoteDrafts[ord.id] ?? ord.adminNote;
                   const isExpanded = Boolean(expandedOrderIds[ord.id]);
@@ -3313,6 +3848,11 @@ export function App() {
                           <span className="text-xs font-bold text-sr-gradient">
                             #{ord.orderNumber}
                           </span>
+                          {ord.isManual && (
+                            <span className="ml-2 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                              Manual
+                            </span>
+                          )}
                           {dateLabel && (
                             <span className="text-[11px] opacity-65 ml-2">{dateLabel}</span>
                           )}
@@ -3348,22 +3888,24 @@ export function App() {
                             {ord.status}
                           </span>
 
-                          <button
-                            type="button"
-                            onClick={() => toggleOrderDetails(ord.id)}
-                            className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold flex items-center gap-1 cursor-pointer ${
-                              isDark
-                                ? 'border-white/15 bg-[#14121B] text-purple-200 hover:bg-white/10'
-                                : 'border-purple-200 bg-white text-purple-900 hover:bg-purple-50'
-                            }`}
-                          >
-                            <span>{isExpanded ? 'Ocultar detalhes' : 'Detalhes'}</span>
-                            {isExpanded ? (
-                              <ChevronUp className="w-3.5 h-3.5" />
-                            ) : (
-                              <ChevronDown className="w-3.5 h-3.5" />
-                            )}
-                          </button>
+                          {isAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => toggleOrderDetails(ord.id)}
+                              className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold flex items-center gap-1 cursor-pointer ${
+                                isDark
+                                  ? 'border-white/15 bg-[#14121B] text-purple-200 hover:bg-white/10'
+                                  : 'border-purple-200 bg-white text-purple-900 hover:bg-purple-50'
+                              }`}
+                            >
+                              <span>{isExpanded ? 'Ocultar detalhes' : 'Detalhes'}</span>
+                              {isExpanded ? (
+                                <ChevronUp className="w-3.5 h-3.5" />
+                              ) : (
+                                <ChevronDown className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
                         </div>
                       </div>
 
@@ -3392,7 +3934,7 @@ export function App() {
                                 Tema, Nome e Idade: {item.customDetails}
                               </p>
                             )}
-                            {isExpanded && (
+                            {isAdmin && isExpanded && (
                               <p className="text-[10px] opacity-65 pt-0.5">
                                 ID do produto: {item.productId} • Valor unitário: R${' '}
                                 {item.unitPrice.toFixed(2).replace('.', ',')}
@@ -3423,52 +3965,87 @@ export function App() {
 
                       {isAdmin && (
                         <div className="pt-2 border-t border-white/10 space-y-2 text-xs">
-                          <div className="flex flex-col sm:flex-row gap-2">
-                            <select
-                              value={currentStatusDraft}
-                              onChange={(e) =>
-                                setOrderStatusDrafts((prev) => ({
-                                  ...prev,
-                                  [ord.id]: e.target.value as OrderStatus,
-                                }))
-                              }
-                              className={`px-3 py-2 rounded-xl border text-xs font-semibold focus:outline-none ${
-                                isDark
-                                  ? 'bg-[#14121B] border-white/15 text-zinc-100'
-                                  : 'bg-white border-purple-200 text-gray-800'
-                              }`}
-                            >
-                              {ORDER_STATUS_OPTIONS.map((st) => (
-                                <option key={st} value={st}>
-                                  {st}
-                                </option>
-                              ))}
-                            </select>
+                          {!ord.finalized && (
+                            <div className="flex flex-col sm:flex-row gap-2">
+                              <select
+                                value={currentStatusDraft}
+                                onChange={(e) =>
+                                  setOrderStatusDrafts((prev) => ({
+                                    ...prev,
+                                    [ord.id]: e.target.value as OrderStatus,
+                                  }))
+                                }
+                                className={`px-3 py-2 rounded-xl border text-xs font-semibold focus:outline-none ${
+                                  isDark
+                                    ? 'bg-[#14121B] border-white/15 text-zinc-100'
+                                    : 'bg-white border-purple-200 text-gray-800'
+                                }`}
+                              >
+                                {ORDER_STATUS_OPTIONS.map((st) => (
+                                  <option key={st} value={st}>
+                                    {st}
+                                  </option>
+                                ))}
+                              </select>
 
-                            <input
-                              type="text"
-                              value={currentNoteDraft}
-                              onChange={(e) =>
-                                setOrderNoteDrafts((prev) => ({
-                                  ...prev,
-                                  [ord.id]: e.target.value,
-                                }))
-                              }
-                              placeholder="Observação do andamento (ex: Falta confirmar tema ou idade...)"
-                              className={`flex-1 px-3 py-2 rounded-xl border text-xs focus:outline-none ${
-                                isDark
-                                  ? 'bg-[#14121B] border-white/15 text-zinc-100'
-                                  : 'bg-white border-purple-200 text-gray-800'
-                              }`}
-                            />
+                              <input
+                                type="text"
+                                value={currentNoteDraft}
+                                onChange={(e) =>
+                                  setOrderNoteDrafts((prev) => ({
+                                    ...prev,
+                                    [ord.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder="Observação do andamento (ex: Falta confirmar tema ou idade...)"
+                                className={`flex-1 px-3 py-2 rounded-xl border text-xs focus:outline-none ${
+                                  isDark
+                                    ? 'bg-[#14121B] border-white/15 text-zinc-100'
+                                    : 'bg-white border-purple-200 text-gray-800'
+                                }`}
+                              />
 
+                              <button
+                                type="button"
+                                disabled={savingOrderId === ord.id}
+                                onClick={() => handleSaveOrderProgress(ord.id)}
+                                className="px-4 py-2 rounded-xl bg-sr-gradient text-white font-semibold text-xs shrink-0 cursor-pointer disabled:opacity-60"
+                              >
+                                {savingOrderId === ord.id ? 'Salvando...' : 'Atualizar'}
+                              </button>
+                            </div>
+                          )}
+
+                          <div className="flex justify-end pt-1">
                             <button
                               type="button"
-                              disabled={savingOrderId === ord.id}
-                              onClick={() => handleSaveOrderProgress(ord.id)}
-                              className="px-4 py-2 rounded-xl bg-sr-gradient text-white font-semibold text-xs shrink-0 cursor-pointer disabled:opacity-60"
+                              disabled={togglingFinalizeOrderId === ord.id}
+                              onClick={() => handleToggleFinalizeOrder(ord)}
+                              className={`px-3.5 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-60 ${
+                                ord.finalized
+                                  ? 'border-amber-400/40 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                                  : 'border-emerald-400/40 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                              }`}
                             >
-                              {savingOrderId === ord.id ? 'Salvando...' : 'Atualizar'}
+                              {ord.finalized ? (
+                                <>
+                                  <RotateCw className="w-3.5 h-3.5" />
+                                  <span>
+                                    {togglingFinalizeOrderId === ord.id
+                                      ? 'Reabrindo...'
+                                      : 'Reabrir pedido'}
+                                  </span>
+                                </>
+                              ) : (
+                                <>
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  <span>
+                                    {togglingFinalizeOrderId === ord.id
+                                      ? 'Finalizando...'
+                                      : 'Pedido finalizado'}
+                                  </span>
+                                </>
+                              )}
                             </button>
                           </div>
                         </div>
@@ -3478,6 +4055,569 @@ export function App() {
                 })}
               </div>
             )}
+
+            {!isAdmin && (
+              <div className={`mt-5 pt-4 border-t flex flex-wrap items-center justify-center gap-3 ${isDark ? 'border-white/10' : 'border-purple-100'}`}>
+                <a
+                  href={INSTAGRAM_URL}
+                  target="_blank"
+                  rel="noreferrer"
+                  className={`inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-full border text-xs font-semibold transition-colors ${
+                    isDark
+                      ? 'bg-[#1C1926] text-zinc-100 border-white/15 hover:bg-[#252132]'
+                      : 'bg-white text-purple-950 border-purple-200 hover:bg-purple-50'
+                  }`}
+                >
+                  <svg
+                    xmlns="http://www.w3.org/2000/svg"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    className="w-4 h-4 text-pink-500"
+                    aria-hidden="true"
+                  >
+                    <rect width="20" height="20" x="2" y="2" rx="5" ry="5" />
+                    <path d="M16 11.37A4 4 0 1 1 12.63 8 4 4 0 0 1 16 11.37z" />
+                    <line x1="17.5" x2="17.51" y1="6.5" y2="6.5" />
+                  </svg>
+                  <span>Siga-nos</span>
+                </a>
+
+                <a
+                  href={`https://wa.me/${WHATSAPP_NUMBER}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-full bg-sr-gradient text-white text-xs font-semibold shadow-sm hover:opacity-95 transition-opacity"
+                >
+                  <MessageCircle className="w-4 h-4" />
+                  <span>Fale conosco</span>
+                </a>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {isAdmin && showManualOrderNotice && (
+        <div className="fixed inset-0 z-[55] bg-black/80 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            className={`rounded-3xl max-w-md w-full p-6 border shadow-2xl space-y-4 ${
+              isDark ? 'bg-[#14121B] border-white/15 text-zinc-100' : 'bg-white border-purple-200 text-gray-800'
+            }`}
+          >
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-full bg-amber-500/20 border border-amber-400/40 flex items-center justify-center shrink-0">
+                <AlertCircle className="w-5 h-5 text-amber-400" />
+              </div>
+              <div className="space-y-1.5">
+                <h4 className="font-bold text-base">Atenção antes de continuar</h4>
+                <p className="text-xs leading-relaxed opacity-90">
+                  Esta função só deve ser usada caso o pedido não tenha sido gerado automaticamente e o pagamento já tenha sido validado
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setShowManualOrderNotice(false)}
+                className={`px-4 py-2 rounded-full border text-xs font-semibold cursor-pointer ${
+                  isDark ? 'border-white/15 text-zinc-300 hover:bg-white/10' : 'border-purple-200 text-purple-900 hover:bg-purple-50'
+                }`}
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmManualNoticeAndOpenForm}
+                className="px-4 py-2 rounded-full bg-sr-gradient text-white text-xs font-semibold cursor-pointer"
+              >
+                Ciente, continuar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {isAdmin && isManualOrderFormOpen && (
+        <div className="fixed inset-0 z-[55] bg-black/80 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            className={`rounded-3xl max-w-lg w-full max-h-[90vh] overflow-y-auto p-6 border shadow-2xl ${
+              isDark ? 'bg-[#14121B] border-white/10 text-zinc-100' : 'bg-white border-purple-100 text-gray-800'
+            }`}
+          >
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="font-bold text-lg flex items-center gap-2">
+                <CirclePlus className="w-5 h-5 text-purple-400" />
+                <span>Novo Pedido Manual</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => setIsManualOrderFormOpen(false)}
+                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={handleCreateManualOrder} className="space-y-3 text-xs">
+              {manualCustomerUsers.length > 0 && (
+                <div>
+                  <label className="block font-semibold mb-1">
+                    Vincular cliente cadastrado (opcional)
+                  </label>
+                  <select
+                    value={manualSelectedUserId}
+                    onChange={(e) => handleSelectManualCustomer(e.target.value)}
+                    className={`w-full px-3.5 py-2.5 rounded-2xl border focus:outline-none ${
+                      isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100' : 'border-purple-100 bg-purple-50/40'
+                    }`}
+                  >
+                    <option value="">-- Preencher manualmente --</option>
+                    {manualCustomerUsers.map((u) => {
+                      const label = [u.firstName, u.lastName].filter(Boolean).join(' ').trim() || u.username || u.email;
+                      return (
+                        <option key={u.uid} value={u.uid}>
+                          {label} ({u.email})
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold mb-1">Nome do Cliente *</label>
+                  <input
+                    type="text"
+                    required
+                    value={manualCustomerName}
+                    onChange={(e) => setManualCustomerName(e.target.value)}
+                    placeholder="Nome completo do cliente"
+                    className={`w-full px-3.5 py-2.5 rounded-2xl border focus:outline-none ${
+                      isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100' : 'border-purple-100 bg-purple-50/40'
+                    }`}
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Telefone / WhatsApp</label>
+                  <input
+                    type="tel"
+                    value={manualCustomerPhone}
+                    onChange={(e) => setManualCustomerPhone(e.target.value)}
+                    placeholder="(83) 9 9999-9999"
+                    className={`w-full px-3.5 py-2.5 rounded-2xl border focus:outline-none ${
+                      isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100' : 'border-purple-100 bg-purple-50/40'
+                    }`}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold mb-1">Selecionar Produto do Catálogo</label>
+                <select
+                  value={manualProductId}
+                  onChange={(e) => handleSelectManualProduct(e.target.value)}
+                  className={`w-full px-3.5 py-2.5 rounded-2xl border focus:outline-none ${
+                    isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100' : 'border-purple-100 bg-purple-50/40'
+                  }`}
+                >
+                  {products.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} - R$ {p.price.toFixed(2).replace('.', ',')}
+                    </option>
+                  ))}
+                  <option value="manual">Outro item personalizado</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block font-semibold mb-1">Nome / Descrição do Item *</label>
+                <input
+                  type="text"
+                  required
+                  value={manualProductName}
+                  onChange={(e) => setManualProductName(e.target.value)}
+                  placeholder="Ex: Topo de Bolo Personalizado 3D"
+                  className={`w-full px-3.5 py-2.5 rounded-2xl border focus:outline-none ${
+                    isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100' : 'border-purple-100 bg-purple-50/40'
+                  }`}
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold mb-1">Opção</label>
+                  <input
+                    type="text"
+                    value={manualOption}
+                    onChange={(e) => setManualOption(e.target.value)}
+                    placeholder="Padrão"
+                    className={`w-full px-3.5 py-2.5 rounded-2xl border focus:outline-none ${
+                      isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100' : 'border-purple-100 bg-purple-50/40'
+                    }`}
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Data do evento</label>
+                  <input
+                    type="date"
+                    value={manualEventDate}
+                    onChange={(e) => setManualEventDate(e.target.value)}
+                    className={`w-full px-3.5 py-2.5 rounded-2xl border focus:outline-none ${
+                      isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100 scheme-dark' : 'border-purple-100 bg-purple-50/40'
+                    }`}
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold mb-1">Tema, Nome e Idade</label>
+                <input
+                  type="text"
+                  value={manualCustomDetails}
+                  onChange={(e) => setManualCustomDetails(e.target.value)}
+                  placeholder="Ex: Tema Jardim, Nome: Sofia, 3 anos"
+                  className={`w-full px-3.5 py-2.5 rounded-2xl border focus:outline-none ${
+                    isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100' : 'border-purple-100 bg-purple-50/40'
+                  }`}
+                />
+              </div>
+
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="block font-semibold mb-1">Qtd.</label>
+                  <input
+                    type="number"
+                    min={1}
+                    required
+                    value={manualQuantity}
+                    onChange={(e) => setManualQuantity(Math.max(1, Number(e.target.value) || 1))}
+                    className={`w-full px-3.5 py-2.5 rounded-2xl border focus:outline-none ${
+                      isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100' : 'border-purple-100 bg-purple-50/40'
+                    }`}
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Total Pago (R$) *</label>
+                  <input
+                    type="text"
+                    required
+                    value={manualTotalPrice}
+                    onChange={(e) => setManualTotalPrice(e.target.value)}
+                    placeholder="35,00"
+                    className={`w-full px-3.5 py-2.5 rounded-2xl border focus:outline-none ${
+                      isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100' : 'border-purple-100 bg-purple-50/40'
+                    }`}
+                  />
+                </div>
+                <div>
+                  <label className="block font-semibold mb-1">Pagamento</label>
+                  <select
+                    value={manualPaymentMethod}
+                    onChange={(e) => setManualPaymentMethod(e.target.value as PaymentMethod)}
+                    className={`w-full px-3 py-2.5 rounded-2xl border focus:outline-none ${
+                      isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100' : 'border-purple-100 bg-purple-50/40'
+                    }`}
+                  >
+                    <option value="pix">Pix</option>
+                    <option value="credit_card">Cartão</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-semibold mb-1">Comprovante / Referência</label>
+                <input
+                  type="text"
+                  value={manualPaymentReference}
+                  onChange={(e) => setManualPaymentReference(e.target.value)}
+                  placeholder="Ex: ID Mercado Pago ou Pix validado"
+                  className={`w-full px-3.5 py-2.5 rounded-2xl border focus:outline-none ${
+                    isDark ? 'border-white/10 bg-[#1C1926] text-zinc-100' : 'border-purple-100 bg-purple-50/40'
+                  }`}
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={savingManualOrder}
+                className="w-full py-3 rounded-full bg-sr-gradient text-white font-semibold text-sm cursor-pointer disabled:opacity-60"
+              >
+                {savingManualOrder ? 'Gerando Pedido Manual...' : 'Salvar Pedido Manual'}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {user && isChatModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
+          <div
+            className={`rounded-3xl max-w-3xl w-full h-[85vh] max-h-[680px] flex flex-col overflow-hidden border shadow-2xl ${
+              isDark ? 'bg-[#14121B] border-white/10 text-zinc-100' : 'bg-white border-purple-100 text-gray-800'
+            }`}
+          >
+            <div className={`px-5 py-4 border-b flex items-center justify-between shrink-0 ${isDark ? 'border-white/10' : 'border-purple-100'}`}>
+              <div className="flex items-center gap-2.5">
+                <MessageSquare className="w-5 h-5 text-pink-400" />
+                <div>
+                  <h3 className="font-bold text-base">
+                    {isAdmin ? 'Atendimento em Tempo Real' : 'SR Produções e Eventos'}
+                  </h3>
+                  <p className="text-[11px] opacity-70">
+                    {isAdmin
+                      ? 'Selecione uma conversa para responder como SR Produções e Eventos'
+                      : 'Chat direto com nossa equipe'}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsChatModalOpen(false)}
+                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="flex-1 flex flex-col md:flex-row min-h-0">
+              {isAdmin && (
+                <div
+                  className={`w-full md:w-72 border-b md:border-b-0 md:border-r overflow-y-auto shrink-0 max-h-44 md:max-h-none ${
+                    isDark ? 'border-white/10 bg-[#110F18]' : 'border-purple-100 bg-purple-50/30'
+                  }`}
+                >
+                  {chatThreads.length === 0 ? (
+                    <p className="text-xs opacity-65 p-4 text-center">
+                      Nenhuma conversa iniciada por clientes ainda.
+                    </p>
+                  ) : (
+                    <div className="p-2 space-y-1.5">
+                      {chatThreads.map((thread) => {
+                        const isSelected = selectedChatUserId === thread.userId;
+                        const label =
+                          thread.customerName || thread.customerUsername || 'Cliente';
+
+                        return (
+                          <div
+                            key={thread.userId}
+                            onClick={() => setSelectedChatUserId(thread.userId)}
+                            className={`p-2.5 rounded-2xl border flex items-center gap-3 transition-all cursor-pointer ${
+                              isSelected
+                                ? isDark
+                                  ? 'bg-purple-500/20 border-purple-400/50'
+                                  : 'bg-purple-100/80 border-purple-300'
+                                : isDark
+                                ? 'bg-[#181622] border-white/5 hover:border-white/15'
+                                : 'bg-white border-purple-100 hover:bg-purple-50'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (thread.customerPhotoURL) {
+                                  openLightbox([thread.customerPhotoURL], 0, label);
+                                } else {
+                                  setToast({
+                                    type: 'err',
+                                    text: 'Este cliente não possui foto de perfil cadastrada.',
+                                  });
+                                }
+                              }}
+                              title={
+                                thread.customerPhotoURL
+                                  ? 'Clique para ampliar a foto do cliente'
+                                  : 'Cliente sem foto'
+                              }
+                              className={`w-10 h-10 rounded-full overflow-hidden border-2 flex items-center justify-center shrink-0 transition-transform hover:scale-105 cursor-pointer ${
+                                isDark
+                                  ? 'bg-[#14121B] border-purple-400/50'
+                                  : 'bg-purple-50 border-purple-300'
+                              }`}
+                            >
+                              {thread.customerPhotoURL ? (
+                                <img
+                                  src={thread.customerPhotoURL}
+                                  alt={label}
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <User className="w-4 h-4 text-purple-400" />
+                              )}
+                            </button>
+
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="text-xs font-bold truncate">{label}</span>
+                                {thread.unreadByAdmin && (
+                                  <span className="w-2 h-2 rounded-full bg-pink-500 shrink-0" />
+                                )}
+                              </div>
+                              <p className="text-[11px] opacity-65 truncate">
+                                {thread.lastMessageText}
+                              </p>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex-1 flex flex-col min-h-0">
+                {isAdmin && selectedChatThread && (
+                  <div
+                    className={`px-4 py-2.5 border-b flex items-center gap-3 shrink-0 ${
+                      isDark ? 'border-white/10 bg-[#181622]' : 'border-purple-100 bg-purple-50/40'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (selectedChatThread.customerPhotoURL) {
+                          openLightbox(
+                            [selectedChatThread.customerPhotoURL],
+                            0,
+                            selectedChatThread.customerName || selectedChatThread.customerUsername
+                          );
+                        } else {
+                          setToast({
+                            type: 'err',
+                            text: 'Este cliente não possui foto de perfil cadastrada.',
+                          });
+                        }
+                      }}
+                      title="Clique para visualizar a foto do cliente"
+                      className={`w-9 h-9 rounded-full overflow-hidden border-2 flex items-center justify-center shrink-0 hover:scale-105 transition-transform cursor-pointer ${
+                        isDark ? 'bg-[#14121B] border-purple-400/50' : 'bg-white border-purple-300'
+                      }`}
+                    >
+                      {selectedChatThread.customerPhotoURL ? (
+                        <img
+                          src={selectedChatThread.customerPhotoURL}
+                          alt={selectedChatThread.customerName}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <User className="w-4 h-4 text-purple-400" />
+                      )}
+                    </button>
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold truncate">
+                        {selectedChatThread.customerName || selectedChatThread.customerUsername}
+                      </p>
+                      {selectedChatThread.customerUsername && (
+                        <p className="text-[10px] opacity-65 truncate">
+                          @{selectedChatThread.customerUsername}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
+                  {isAdmin && !selectedChatUserId ? (
+                    <div className="h-full flex items-center justify-center text-xs opacity-65 text-center px-4">
+                      Selecione um cliente na lista ao lado para visualizar e responder a conversa.
+                    </div>
+                  ) : chatMessages.length === 0 ? (
+                    <div className="h-full flex items-center justify-center text-xs opacity-65 text-center px-4">
+                      {isAdmin
+                        ? 'Nenhuma mensagem nesta conversa.'
+                        : 'Envie sua dúvida abaixo. Nossa equipe responderá por aqui!'}
+                    </div>
+                  ) : (
+                    chatMessages.map((msg) => {
+                      const isOwnBubble = isAdmin
+                        ? msg.senderRole === 'admin'
+                        : msg.senderRole === 'customer';
+                      const timeStr = msg.createdAtMs
+                        ? new Date(msg.createdAtMs).toLocaleTimeString('pt-BR', {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })
+                        : '';
+
+                      return (
+                        <div
+                          key={msg.id}
+                          className={`flex flex-col ${
+                            isOwnBubble ? 'items-end' : 'items-start'
+                          }`}
+                        >
+                          <span className="text-[10px] opacity-65 mb-0.5 px-1">
+                            {msg.senderRole === 'admin'
+                              ? 'SR Produções e Eventos'
+                              : msg.senderDisplayName}
+                          </span>
+                          <div
+                            className={`max-w-[80%] px-3.5 py-2.5 rounded-2xl text-xs leading-relaxed break-words ${
+                              isOwnBubble
+                                ? 'bg-sr-gradient text-white rounded-br-sm'
+                                : isDark
+                                ? 'bg-[#1C1926] border border-white/10 text-zinc-100 rounded-bl-sm'
+                                : 'bg-purple-50 border border-purple-100 text-gray-800 rounded-bl-sm'
+                            }`}
+                          >
+                            <p>{msg.text}</p>
+                            {timeStr && (
+                              <span
+                                className={`block text-[9px] mt-1 text-right ${
+                                  isOwnBubble ? 'text-white/80' : 'opacity-55'
+                                }`}
+                              >
+                                {timeStr}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
+                  <div ref={chatMessagesEndRef} />
+                </div>
+
+                {(!isAdmin || selectedChatUserId) && (
+                  <form
+                    onSubmit={handleSendChatMessage}
+                    className={`p-3 border-t flex items-center gap-2 shrink-0 ${
+                      isDark ? 'border-white/10 bg-[#110F18]' : 'border-purple-100 bg-purple-50/30'
+                    }`}
+                  >
+                    <input
+                      type="text"
+                      value={chatInputText}
+                      onChange={(e) => setChatInputText(e.target.value)}
+                      placeholder={
+                        isAdmin
+                          ? 'Responder como SR Produções e Eventos...'
+                          : 'Digite sua mensagem...'
+                      }
+                      className={`flex-1 px-4 py-2.5 rounded-full border text-xs focus:outline-none ${
+                        isDark
+                          ? 'bg-[#1C1926] border-white/10 text-zinc-100 placeholder-zinc-500'
+                          : 'bg-white border-purple-200 text-gray-800 placeholder-gray-400'
+                      }`}
+                    />
+                    <button
+                      type="submit"
+                      disabled={sendingChatMessage || !chatInputText.trim()}
+                      aria-label="Enviar mensagem"
+                      className="w-10 h-10 rounded-full bg-sr-gradient text-white flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-50"
+                    >
+                      <Send className="w-4 h-4" />
+                    </button>
+                  </form>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       )}
@@ -4865,19 +6005,18 @@ export function App() {
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <div className="flex items-center gap-2">
-                              <span className="font-bold">{rev.authorLabel}</span>
-                              {rev.updatedAtMs && rev.updatedAtMs > rev.createdAtMs ? (
-                                <span className="text-[10px] opacity-55">(editado)</span>
-                              ) : null}
-                            </div>
+                            <span className="font-bold">{rev.authorLabel}</span>
                             <div className="flex items-center gap-2">
                               <span className="flex items-center gap-0.5 text-amber-400">
-                                {Array.from({ length: 5 }).map((_, i) => (
+                                {[1, 2, 3, 4, 5].map((s) => (
                                   <Star
-                                    key={i}
+                                    key={s}
                                     className={`w-3 h-3 ${
-                                      i < rev.rating ? 'fill-amber-400 text-amber-400' : 'text-zinc-600'
+                                      s <= rev.rating
+                                        ? 'fill-amber-400 text-amber-400'
+                                        : isDark
+                                        ? 'text-zinc-600'
+                                        : 'text-gray-300'
                                     }`}
                                   />
                                 ))}
@@ -4897,23 +6036,22 @@ export function App() {
                               {isAdmin && (
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    setReplyingReviewId((prev) => (prev === rev.id ? null : rev.id));
-                                    setReplyDrafts((prev) => ({
-                                      ...prev,
-                                      [rev.id]: prev[rev.id] ?? rev.adminReply ?? '',
-                                    }));
-                                  }}
-                                  className="text-[11px] text-purple-400 hover:underline cursor-pointer"
+                                  onClick={() =>
+                                    setReplyingReviewId((prev) =>
+                                      prev === rev.id ? null : rev.id
+                                    )
+                                  }
+                                  className="text-[11px] text-pink-400 hover:underline flex items-center gap-0.5 cursor-pointer"
                                 >
-                                  {rev.adminReply ? 'Editar resposta' : 'Responder'}
+                                  <CornerDownRight className="w-3 h-3" />
+                                  <span>{rev.adminReply ? 'Editar resposta' : 'Responder'}</span>
                                 </button>
                               )}
                             </div>
                           </div>
 
                           {rev.comment && (
-                            <p className="opacity-85 leading-relaxed">{rev.comment}</p>
+                            <p className="leading-relaxed opacity-90">{rev.comment}</p>
                           )}
 
                           {rev.media && rev.media.length > 0 && (
@@ -4924,7 +6062,7 @@ export function App() {
                                     key={idx}
                                     src={m.url}
                                     controls
-                                    className="max-h-40 rounded-xl border border-white/10 bg-black"
+                                    className="w-36 h-24 rounded-xl object-cover bg-black border border-white/10"
                                   />
                                 ) : (
                                   <img
@@ -4934,11 +6072,11 @@ export function App() {
                                     onClick={() =>
                                       openLightbox(
                                         revPhotos.length > 0 ? revPhotos : [m.url],
-                                        0,
-                                        `Mídia de ${rev.authorLabel}`
+                                        Math.max(0, revPhotos.indexOf(m.url)),
+                                        `Foto de ${rev.authorLabel}`
                                       )
                                     }
-                                    className="w-20 h-20 rounded-xl object-cover border border-white/10 cursor-zoom-in"
+                                    className="w-20 h-20 rounded-xl object-cover cursor-zoom-in border border-white/10 hover:scale-105 transition-transform"
                                   />
                                 )
                               )}
@@ -4947,32 +6085,32 @@ export function App() {
 
                           {rev.adminReply && (
                             <div
-                              className={`p-2.5 rounded-xl border flex items-start gap-2 text-[11px] ${
+                              className={`mt-2 p-2.5 rounded-xl border-l-2 border-purple-500 text-xs ${
                                 isDark
-                                  ? 'bg-purple-500/10 border-purple-400/25 text-purple-100'
-                                  : 'bg-purple-50 border-purple-200 text-purple-950'
+                                  ? 'bg-[#14121B] text-purple-100'
+                                  : 'bg-purple-50 text-purple-950'
                               }`}
                             >
-                              <CornerDownRight className="w-3.5 h-3.5 text-purple-400 shrink-0 mt-0.5" />
-                              <div>
-                                <span className="font-bold text-purple-400">
-                                  Resposta do Administrador:{' '}
-                                </span>
-                                <span>{rev.adminReply}</span>
-                              </div>
+                              <p className="text-[11px] font-bold text-purple-400 mb-0.5">
+                                Resposta de SR Produções e Eventos
+                              </p>
+                              <p className="leading-relaxed">{rev.adminReply}</p>
                             </div>
                           )}
 
                           {isAdmin && replyingReviewId === rev.id && (
-                            <div className="flex gap-2 pt-1">
+                            <div className="pt-2 flex flex-col sm:flex-row gap-2">
                               <input
                                 type="text"
                                 value={replyDrafts[rev.id] ?? ''}
                                 onChange={(e) =>
-                                  setReplyDrafts((prev) => ({ ...prev, [rev.id]: e.target.value }))
+                                  setReplyDrafts((prev) => ({
+                                    ...prev,
+                                    [rev.id]: e.target.value,
+                                  }))
                                 }
-                                placeholder="Escreva a resposta do administrador..."
-                                className={`flex-1 px-3 py-1.5 rounded-xl border text-[11px] focus:outline-none ${
+                                placeholder="Escreva a resposta oficial da loja..."
+                                className={`flex-1 px-3 py-2 rounded-xl border text-xs focus:outline-none ${
                                   isDark
                                     ? 'bg-[#14121B] border-white/15 text-zinc-100'
                                     : 'bg-purple-50/40 border-purple-200 text-gray-800'
@@ -4982,9 +6120,9 @@ export function App() {
                                 type="button"
                                 disabled={savingReplyId === rev.id}
                                 onClick={() => handleSaveAdminReply(rev.id)}
-                                className="px-3 py-1.5 rounded-xl bg-sr-gradient text-white text-[11px] font-semibold cursor-pointer disabled:opacity-60"
+                                className="px-3.5 py-2 rounded-xl bg-sr-gradient text-white font-semibold text-xs shrink-0 cursor-pointer disabled:opacity-60"
                               >
-                                {savingReplyId === rev.id ? 'Salvando...' : 'Salvar'}
+                                {savingReplyId === rev.id ? 'Salvando...' : 'Salvar resposta'}
                               </button>
                             </div>
                           )}
@@ -5001,21 +6139,27 @@ export function App() {
 
       {lightboxImages.length > 0 && (
         <div
-          className="fixed inset-0 z-[60] bg-black/95 backdrop-blur-md flex flex-col select-none"
+          onClick={closeLightbox}
           onWheel={handleZoomWheel}
+          className="fixed inset-0 z-[60] bg-black/92 backdrop-blur-xs flex flex-col items-center justify-center p-4 select-none"
         >
-          <div className="flex items-center justify-between px-4 py-3 border-b border-white/10 text-white z-10">
-            <div className="min-w-0 pr-3">
-              <p className="text-xs md:text-sm font-semibold truncate">{lightboxTitle}</p>
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-4xl flex items-center justify-between gap-2 text-white mb-3 px-2"
+          >
+            <div className="min-w-0">
+              <p className="text-xs font-semibold truncate">
+                {lightboxTitle || 'Visualização de Foto'}
+              </p>
               <p className="text-[11px] text-zinc-400">
-                Foto {lightboxIndex + 1} de {lightboxImages.length} • Zoom {Math.round(zoomScale * 100)}% (duplo clique ou pinça para ampliar)
+                Foto {lightboxIndex + 1} de {lightboxImages.length} • Zoom {Math.round(zoomScale * 100)}%
               </p>
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                onClick={() => adjustZoom(-0.4)}
+                onClick={() => adjustZoom(-0.5)}
                 disabled={zoomScale <= 1}
                 title="Diminuir zoom"
                 className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-40 flex items-center justify-center cursor-pointer"
@@ -5024,7 +6168,7 @@ export function App() {
               </button>
               <button
                 type="button"
-                onClick={() => adjustZoom(0.4)}
+                onClick={() => adjustZoom(0.5)}
                 disabled={zoomScale >= 4}
                 title="Aumentar zoom"
                 className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 disabled:opacity-40 flex items-center justify-center cursor-pointer"
@@ -5034,7 +6178,7 @@ export function App() {
               <button
                 type="button"
                 onClick={resetZoomState}
-                title="Restaurar tamanho original"
+                title="Resetar zoom"
                 className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
               >
                 <RotateCcw className="w-4 h-4" />
@@ -5043,7 +6187,7 @@ export function App() {
                 type="button"
                 onClick={closeLightbox}
                 title="Fechar visualização"
-                className="w-9 h-9 rounded-full bg-rose-600/80 hover:bg-rose-600 flex items-center justify-center ml-1 cursor-pointer"
+                className="w-9 h-9 rounded-full bg-white/15 hover:bg-rose-600 flex items-center justify-center cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -5051,7 +6195,7 @@ export function App() {
           </div>
 
           <div
-            className="flex-1 relative overflow-hidden flex items-center justify-center touch-none"
+            onClick={(e) => e.stopPropagation()}
             onMouseDown={handleZoomMouseDown}
             onMouseMove={handleZoomMouseMove}
             onMouseUp={handleZoomMouseUp}
@@ -5059,44 +6203,48 @@ export function App() {
             onTouchStart={handleZoomTouchStart}
             onTouchMove={handleZoomTouchMove}
             onTouchEnd={handleZoomTouchEnd}
+            className="relative flex-1 w-full max-w-4xl flex items-center justify-center overflow-hidden rounded-2xl"
           >
             {lightboxImages.length > 1 && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => handleLightboxStep(-1)}
-                  title="Foto anterior"
-                  className="absolute left-3 md:left-6 z-10 w-10 h-10 rounded-full bg-white/15 hover:bg-white/30 text-white flex items-center justify-center cursor-pointer"
-                >
-                  <ChevronLeft className="w-6 h-6" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleLightboxStep(1)}
-                  title="Próxima foto"
-                  className="absolute right-3 md:right-6 z-10 w-10 h-10 rounded-full bg-white/15 hover:bg-white/30 text-white flex items-center justify-center cursor-pointer"
-                >
-                  <ChevronRight className="w-6 h-6" />
-                </button>
-              </>
+              <button
+                type="button"
+                onClick={() => handleLightboxStep(-1)}
+                aria-label="Foto anterior"
+                className="absolute left-3 z-10 w-10 h-10 rounded-full bg-black/65 hover:bg-purple-600 text-white flex items-center justify-center cursor-pointer"
+              >
+                <ChevronLeft className="w-5 h-5" />
+              </button>
             )}
 
             <img
               src={lightboxImages[lightboxIndex]}
-              alt={lightboxTitle}
-              draggable={false}
+              alt={lightboxTitle || 'Foto ampliada'}
               onDoubleClick={handleToggleDoubleZoom}
+              draggable={false}
               style={{
                 transform: `translate(${panOffset.x}px, ${panOffset.y}px) scale(${zoomScale})`,
-                transition: isDraggingZoom ? 'none' : 'transform 150ms ease-out',
                 cursor: zoomScale > 1 ? (isDraggingZoom ? 'grabbing' : 'grab') : 'zoom-in',
               }}
-              className="max-h-[75vh] max-w-[92vw] object-contain rounded-xl"
+              className="max-h-[72vh] max-w-full object-contain transition-transform duration-150"
             />
+
+            {lightboxImages.length > 1 && (
+              <button
+                type="button"
+                onClick={() => handleLightboxStep(1)}
+                aria-label="Próxima foto"
+                className="absolute right-3 z-10 w-10 h-10 rounded-full bg-black/65 hover:bg-purple-600 text-white flex items-center justify-center cursor-pointer"
+              >
+                <ChevronRight className="w-5 h-5" />
+              </button>
+            )}
           </div>
 
           {lightboxImages.length > 1 && (
-            <div className="px-4 py-3 border-t border-white/10 flex items-center justify-center gap-2 overflow-x-auto no-scrollbar">
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="mt-3 flex items-center gap-2 overflow-x-auto max-w-full px-2 py-1"
+            >
               {lightboxImages.map((imgUrl, idx) => (
                 <button
                   key={idx}
@@ -5105,17 +6253,11 @@ export function App() {
                     setLightboxIndex(idx);
                     resetZoomState();
                   }}
-                  className={`w-14 h-14 rounded-xl overflow-hidden border-2 shrink-0 transition-all cursor-pointer ${
-                    lightboxIndex === idx
-                      ? 'border-purple-400 scale-105'
-                      : 'border-white/20 opacity-60 hover:opacity-100'
+                  className={`w-12 h-12 rounded-lg overflow-hidden border-2 shrink-0 cursor-pointer ${
+                    lightboxIndex === idx ? 'border-purple-400 scale-105' : 'border-white/20 opacity-65 hover:opacity-100'
                   }`}
                 >
-                  <img
-                    src={imgUrl}
-                    alt={`Miniatura ${idx + 1}`}
-                    className="w-full h-full object-cover"
-                  />
+                  <img src={imgUrl} alt={`Miniatura ${idx + 1}`} className="w-full h-full object-cover" />
                 </button>
               ))}
             </div>
@@ -5125,119 +6267,141 @@ export function App() {
 
       {totalItems > 0 && (
         <button
-          type="button"
           onClick={() => setIsCartOpen(true)}
-          className="fixed bottom-6 right-6 z-40 bg-sr-gradient text-white px-5 py-3.5 rounded-full shadow-xl flex items-center gap-2.5 font-semibold text-sm hover:scale-105 transition-transform cursor-pointer"
+          className="fixed bottom-5 right-5 z-40 bg-sr-gradient text-white px-5 py-3.5 rounded-full shadow-2xl flex items-center gap-2.5 font-semibold text-sm hover:scale-105 transition-transform cursor-pointer"
         >
           <ShoppingCart className="w-5 h-5" />
-          <span>Ver Pedido ({totalItems})</span>
+          <span>Carrinho ({totalItems})</span>
           <span className="bg-black/25 px-2.5 py-0.5 rounded-full text-xs">
             R$ {totalPrice.toFixed(2).replace('.', ',')}
           </span>
         </button>
       )}
 
+      {/* Botão flutuante de Chat em tempo real fora do rodapé */}
+      <button
+        type="button"
+        onClick={handleOpenChatModal}
+        aria-label="Abrir chat em tempo real"
+        title="Chat em tempo real"
+        className={`fixed right-5 z-40 w-13 h-13 rounded-full bg-sr-gradient text-white shadow-2xl flex items-center justify-center hover:scale-105 transition-all cursor-pointer ${
+          totalItems > 0 ? 'bottom-22' : 'bottom-5'
+        }`}
+      >
+        <MessageSquare className="w-5 h-5" />
+        {user && isAdmin && unreadAdminChatsCount > 0 && (
+          <span className="w-3 h-3 rounded-full bg-emerald-400 ring-2 ring-[#0A090E] absolute -top-0.5 -right-0.5" />
+        )}
+      </button>
+
       {isCartOpen && (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex justify-end">
           <div
-            className={`w-full max-w-md h-full flex flex-col justify-between p-6 border-l transition-colors ${
+            className={`w-full max-w-md h-full flex flex-col justify-between p-6 shadow-2xl border-l transition-colors ${
               isDark
                 ? 'bg-[#14121B] border-white/10 text-zinc-100'
                 : 'bg-white border-purple-100 text-gray-800'
             }`}
           >
-            <div className={`flex items-center justify-between pb-4 border-b ${isDark ? 'border-white/10' : 'border-purple-100'}`}>
-              <h3 className="font-bold text-lg flex items-center gap-2">
-                <ShoppingCart className="w-5 h-5 text-purple-400" />
-                Seu Pedido ({totalItems})
-              </h3>
-              <button
-                type="button"
-                onClick={() => setIsCartOpen(false)}
-                className={`w-8 h-8 rounded-full flex items-center justify-center cursor-pointer ${
-                  isDark ? 'hover:bg-white/10' : 'hover:bg-purple-50'
-                }`}
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
+            <div className="overflow-y-auto flex-1 pr-1">
+              <div className={`flex items-center justify-between pb-4 border-b mb-4 ${isDark ? 'border-white/10' : 'border-purple-100'}`}>
+                <h3 className="font-bold text-lg flex items-center gap-2">
+                  <ShoppingCart className="w-5 h-5 text-purple-400" /> Seu Carrinho
+                </h3>
+                <button
+                  onClick={() => setIsCartOpen(false)}
+                  className={`w-8 h-8 rounded-full flex items-center justify-center cursor-pointer ${
+                    isDark ? 'hover:bg-white/10' : 'hover:bg-purple-50'
+                  }`}
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
 
-            <div className="flex-1 overflow-y-auto py-4 space-y-3">
               {cart.length === 0 ? (
-                <p className={`text-sm text-center py-10 ${isDark ? 'text-zinc-400' : 'text-gray-500'}`}>
-                  Seu carrinho está vazio.
-                </p>
+                <div className="text-center py-12 opacity-70 text-sm">
+                  Seu carrinho está vazio. Escolha um item para personalizar!
+                </div>
               ) : (
-                cart.map((item) => (
-                  <div
-                    key={item.cartId}
-                    className={`p-3.5 rounded-2xl border flex gap-3 ${
-                      isDark ? 'bg-[#1C1926] border-white/10' : 'bg-purple-50/50 border-purple-100'
-                    }`}
-                  >
-                    <img
-                      src={item.product.image}
-                      alt={item.product.name}
-                      className="w-16 h-16 rounded-xl object-cover shrink-0"
-                    />
-                    <div className="flex-1 min-w-0">
-                      <p className="text-xs font-semibold line-clamp-1">{item.product.name}</p>
-                      <p className={`text-[11px] ${isDark ? 'text-zinc-400' : 'text-gray-500'}`}>
-                        Opção: {item.option}
-                      </p>
-                      {item.eventDate && (
-                        <p className={`text-[11px] ${isDark ? 'text-purple-300' : 'text-purple-600'}`}>
-                          Data do evento: {formatDateBR(item.eventDate)}
-                        </p>
-                      )}
-                      {item.customDetails && (
-                        <p className={`text-[11px] line-clamp-2 ${isDark ? 'text-zinc-400' : 'text-gray-600'}`}>
-                          Tema, Nome e Idade: {item.customDetails}
-                        </p>
-                      )}
-                      <div className="flex items-center justify-between mt-2">
-                        <span className="text-xs font-bold text-sr-gradient">
-                          R$ {(item.product.price * item.quantity).toFixed(2).replace('.', ',')}
-                        </span>
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => handleUpdateQty(item.cartId, -1)}
-                            className={`w-6 h-6 rounded-full flex items-center justify-center cursor-pointer ${
-                              isDark ? 'bg-white/10' : 'bg-purple-100/70'
-                            }`}
-                          >
-                            <Minus className="w-3 h-3" />
-                          </button>
-                          <span className="text-xs px-1">{item.quantity}</span>
-                          <button
-                            type="button"
-                            onClick={() => handleUpdateQty(item.cartId, 1)}
-                            className={`w-6 h-6 rounded-full flex items-center justify-center cursor-pointer ${
-                              isDark ? 'bg-white/10' : 'bg-purple-100/70'
-                            }`}
-                          >
-                            <Plus className="w-3 h-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveItem(item.cartId)}
-                            className="w-6 h-6 rounded-full text-rose-400 hover:bg-rose-500/10 flex items-center justify-center ml-1 cursor-pointer"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
+                <div className="space-y-4">
+                  {cart.map((item) => (
+                    <div
+                      key={item.cartId}
+                      className={`flex gap-3 p-3 rounded-2xl border ${
+                        isDark
+                          ? 'bg-[#1C1926] border-white/10'
+                          : 'bg-purple-50/40 border-purple-100'
+                      }`}
+                    >
+                      <img
+                        src={item.product.images[0] || item.product.image}
+                        alt={item.product.name}
+                        onClick={() =>
+                          openLightbox(
+                            item.product.images.length > 0 ? item.product.images : [item.product.image],
+                            0,
+                            item.product.name
+                          )
+                        }
+                        className="w-16 h-16 rounded-xl object-cover shrink-0 cursor-zoom-in"
+                      />
+                      <div className="flex-1 min-w-0">
+                        <h4 className="text-xs font-semibold truncate">{item.product.name}</h4>
+                        <p className="text-[11px] opacity-75">Opção: {item.option}</p>
+                        {item.eventDate && (
+                          <p className="text-[11px] text-purple-400 font-medium">
+                            Evento: {formatDateBR(item.eventDate)}
+                          </p>
+                        )}
+                        {item.customDetails && (
+                          <p className="text-[11px] opacity-80 line-clamp-2 mt-0.5">
+                            Obs: {item.customDetails}
+                          </p>
+                        )}
+                        <div className="flex items-center justify-between mt-2">
+                          <span className="text-xs font-bold text-sr-gradient">
+                            R$ {(item.product.price * item.quantity).toFixed(2).replace('.', ',')}
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => handleUpdateQty(item.cartId, -1)}
+                              className={`w-6 h-6 rounded-full border flex items-center justify-center cursor-pointer ${
+                                isDark ? 'bg-[#14121B] border-white/15' : 'bg-white border-purple-200'
+                              }`}
+                            >
+                              <Minus className="w-3 h-3" />
+                            </button>
+                            <span className="text-xs font-semibold w-4 text-center">{item.quantity}</span>
+                            <button
+                              type="button"
+                              onClick={() => handleUpdateQty(item.cartId, 1)}
+                              className={`w-6 h-6 rounded-full border flex items-center justify-center cursor-pointer ${
+                                isDark ? 'bg-[#14121B] border-white/15' : 'bg-white border-purple-200'
+                              }`}
+                            >
+                              <Plus className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveItem(item.cartId)}
+                              className="w-6 h-6 rounded-full text-rose-400 hover:bg-rose-500/15 flex items-center justify-center ml-1 cursor-pointer"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
                       </div>
                     </div>
-                  </div>
-                ))
+                  ))}
+                </div>
               )}
             </div>
 
             {cart.length > 0 && (
               <div className={`pt-4 border-t space-y-3 ${isDark ? 'border-white/10' : 'border-purple-100'}`}>
                 <div className="flex items-center justify-between text-sm font-bold">
-                  <span>Total</span>
+                  <span>Total estimado</span>
                   <span className="text-lg text-sr-gradient">
                     R$ {totalPrice.toFixed(2).replace('.', ',')}
                   </span>
@@ -5245,10 +6409,12 @@ export function App() {
                 <button
                   type="button"
                   onClick={handleCheckoutCartOnSite}
-                  className="w-full py-3 px-4 rounded-full bg-sr-gradient text-white font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer"
+                  className={`w-full py-3.5 px-4 rounded-full bg-sr-gradient text-white font-semibold text-sm flex items-center justify-center gap-2 hover:opacity-95 transition-opacity cursor-pointer ${
+                    isDark ? 'shadow-lg shadow-purple-950/60' : 'shadow-lg shadow-purple-200'
+                  }`}
                 >
-                  <CreditCard className="w-4 h-4" />
-                  <span>Pagar pelo Site (Pix ou Cartão)</span>
+                  <Zap className="w-4 h-4" />
+                  Finalizar Pedido
                 </button>
               </div>
             )}
@@ -5258,10 +6424,10 @@ export function App() {
 
       {toast && (
         <div
-          className={`fixed bottom-5 left-5 z-50 max-w-sm px-4 py-3 rounded-2xl border shadow-xl text-xs font-medium flex items-center gap-2 ${
+          className={`fixed top-5 right-5 z-[70] max-w-sm px-4 py-3 rounded-2xl border shadow-2xl text-xs font-semibold flex items-center gap-2.5 backdrop-blur-md ${
             toast.type === 'ok'
-              ? 'bg-[#14121B] text-white border-emerald-500/40'
-              : 'bg-[#14121B] text-white border-rose-500/40'
+              ? 'bg-emerald-950/90 border-emerald-400/40 text-emerald-200'
+              : 'bg-rose-950/90 border-rose-400/40 text-rose-200'
           }`}
         >
           {toast.type === 'ok' ? (
@@ -5274,34 +6440,34 @@ export function App() {
       )}
 
       <footer
-        className={`border-t py-5 mt-12 transition-colors ${
+        className={`border-t mt-12 py-6 transition-colors duration-300 ${
           isDark
-            ? 'bg-[#0D0B12] border-white/10 text-zinc-400'
-            : 'bg-white border-purple-100/80 text-gray-600'
+            ? 'bg-[#0A090E] border-white/10 text-zinc-400'
+            : 'bg-white border-purple-100 text-gray-500'
         }`}
       >
-        <div className="max-w-6xl mx-auto px-4 flex flex-row items-center justify-between gap-3">
+        <div className="max-w-6xl mx-auto px-4 flex flex-wrap items-center justify-between gap-4 text-xs">
           <button
             type="button"
             onClick={handleScrollToTop}
             aria-label="Voltar ao topo"
-            className="flex items-center justify-start shrink-0 cursor-pointer"
+            className="flex items-center justify-center shrink-0 cursor-pointer"
           >
             <img
               src="/logo-sr1.png"
-              alt="SR Produções e Eventos"
-              className={`h-14 md:h-16 w-auto object-contain transition-all ${
-                isDark ? 'rounded-xl brightness-105 contrast-105' : 'rounded-xl'
+              alt="SR Produções e Eventos - Sonho Realizado"
+              className={`h-12 md:h-14 w-auto object-contain transition-all ${
+                isDark ? 'rounded-lg brightness-105 contrast-105' : 'rounded-lg'
               }`}
             />
           </button>
 
-          <div className="flex flex-wrap items-center justify-end gap-2 ml-auto">
+          <div className="flex flex-wrap items-center gap-2.5">
             <a
               href={INSTAGRAM_URL}
               target="_blank"
               rel="noreferrer"
-              className={`inline-flex items-center gap-2 px-4 md:px-5 py-2.5 rounded-full border text-xs md:text-sm font-semibold transition-colors shrink-0 ${
+              className={`inline-flex items-center justify-center gap-2 px-4 py-2 rounded-full border font-semibold transition-colors ${
                 isDark
                   ? 'bg-[#16141F] text-zinc-100 border-white/15 hover:bg-[#1F1C2B]'
                   : 'bg-white text-purple-950 border-purple-200 hover:bg-purple-50'
@@ -5329,7 +6495,7 @@ export function App() {
               href={`https://wa.me/${WHATSAPP_NUMBER}`}
               target="_blank"
               rel="noreferrer"
-              className="inline-flex items-center gap-2 px-4 md:px-5 py-2.5 rounded-full bg-sr-gradient text-white text-xs md:text-sm font-semibold shadow-sm hover:opacity-95 transition-opacity shrink-0"
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 rounded-full bg-sr-gradient text-white font-semibold shadow-sm hover:opacity-95 transition-opacity"
             >
               <MessageCircle className="w-4 h-4" />
               <span>Fale conosco</span>
