@@ -1492,7 +1492,9 @@ export function App() {
     } else {
       updateDoc(doc(db, 'chats', user.uid), {
         unreadCountCustomer: 0,
-      }).catch(() => {});
+      }).catch((err) => {
+        console.warn('Não foi possível zerar o contador de não lidas do cliente:', err);
+      });
     }
   };
   const openChatRef = useRef<(targetUserId?: string) => void>(() => {});
